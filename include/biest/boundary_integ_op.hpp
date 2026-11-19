@@ -223,9 +223,10 @@ template <class Real, sctl::Integer HedgehogOrder = 1> class FieldPeriodBIOp {
 
     /**
      * Set up the operator on the surfaces and the targets of SetGrids(), in the memory of the earlier setup, with the
-     * panels between surfaces fit to the fields refine on the quadrature grids too (see BIOp::SetupSingular()).
+     * panels between surfaces fit to the fields refine on the quadrature grids too, and the field periods NFP of the
+     * surfaces (see BIOp::SetupSingular()).
      */
-    template <class Kernel> void SetupSingular0(const Kernel& ker, const Real tol, const SingularQuadParams& quad, const sctl::Vector<Real>& refine);
+    template <class Kernel> void SetupSingular0(const Kernel& ker, const Real tol, const SingularQuadParams& quad, const sctl::Vector<Real>& refine, sctl::Integer NFP);
 
     BIOp* biop;
     sctl::StaticArray<sctl::Integer,2> kdim_; // the density and potential components of the kernel of the setup

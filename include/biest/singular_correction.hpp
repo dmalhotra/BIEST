@@ -20,6 +20,10 @@ namespace biest {
  * of rad_nodes radii and ang_nodes angles. A value of zero is chosen from the tolerance and the anisotropy of the grid
  * (see SingularCorrection::QuadGrid() and SingularCorrection::QuadParams()); the two upsampling factors are given
  * together or not at all.
+ *
+ * The singular quadrature interpolates the density from the patch to the polar grid, or with interp_density_area the
+ * density times the area element: more accurate when that product is the smoother of the two, as for a density that
+ * contains the unit normal on a surface whose area element varies sharply; less accurate for a smooth density.
  */
 struct SingularQuadParams {
   sctl::Integer patch_rad = 0; ///< radius of the patch, in grid spacings: (2 patch_rad + 1)^2 grid points
@@ -27,6 +31,7 @@ struct SingularQuadParams {
   sctl::Integer ang_nodes = 0; ///< angular nodes of the polar grid, an even number for principal values
   sctl::Integer upsample_t = 0; ///< toroidal upsampling factor of the quadrature grid
   sctl::Integer upsample_p = 0; ///< poloidal upsampling factor of the quadrature grid
+  bool interp_density_area = false; ///< interpolate the density times the area element, instead of the density
 };
 
 /**
@@ -157,8 +162,8 @@ template <class Real, sctl::Integer KDIM0, sctl::Integer KDIM1, sctl::Integer He
   private:
 
     // The corrections of local target i, for the interpolation order IORD (0 for the order of the tables below
-    // MAX_INTERP_ORDER)
-    template <sctl::Integer IORD> void SetupTarget(sctl::Long i, const sctl::Vector<Real>& SrcCoord, const sctl::Vector<Real>& SrcGrad, const KernelFunction<Real,COORD_DIM,KDIM0,KDIM1>& ker, Real normal_orient, sctl::Vector<Real>& work_buffer);
+    // MAX_INTERP_ORDER), and density_area as SingularQuadParams::interp_density_area
+    template <sctl::Integer IORD> void SetupTarget(sctl::Long i, const sctl::Vector<Real>& SrcCoord, const sctl::Vector<Real>& SrcGrad, const KernelFunction<Real,COORD_DIM,KDIM0,KDIM1>& ker, Real normal_orient, bool density_area, sctl::Vector<Real>& work_buffer);
 
     static void SetPatch(sctl::Vector<Real>& out, sctl::Long t0, sctl::Long p0, const sctl::Vector<Real>& in, sctl::Long Nt, sctl::Long Np, sctl::Integer PATCH_DIM);
 
@@ -474,20 +479,21 @@ template <class Real, sctl::Integer KDIM0, sctl::Integer KDIM1, sctl::Integer He
   MGrid_.ReInit(Nloc * KDIM1 * T.Kp);
 
   const sctl::Integer Nthread = omp_get_max_threads();
-  sctl::omp_par::parallel_for(Nthread, [this,Nloc,Nthread,&Xsrc,&dXsrc,&ker,normal_orient,&T](const sctl::Long tid) {
+  const bool density_area = params.interp_density_area;
+  sctl::omp_par::parallel_for(Nthread, [this,Nloc,Nthread,&Xsrc,&dXsrc,&ker,normal_orient,density_area,&T](const sctl::Long tid) {
     // The work buffer of the thread, in its scratch memory, which the next setup uses again (see SurfaceOp::SurfGrad)
     sctl::ScratchBuf<Real> work_buff_buf(T.WorkBuffSize);
     sctl::Vector<Real> work_buff(work_buff_buf, false);
     const sctl::Long i0 = Nloc * (tid + 0) / Nthread;
     const sctl::Long i1 = Nloc * (tid + 1) / Nthread;
     for (sctl::Long i = i0; i < i1; i++) {
-      if (T.INTERP_ORDER == MAX_INTERP_ORDER) SetupTarget<MAX_INTERP_ORDER>(i, Xsrc, dXsrc, ker, normal_orient, work_buff);
-      else SetupTarget<0>(i, Xsrc, dXsrc, ker, normal_orient, work_buff);
+      if (T.INTERP_ORDER == MAX_INTERP_ORDER) SetupTarget<MAX_INTERP_ORDER>(i, Xsrc, dXsrc, ker, normal_orient, density_area, work_buff);
+      else SetupTarget<0>(i, Xsrc, dXsrc, ker, normal_orient, density_area, work_buff);
     }
   });
 }
 
-template <class Real, sctl::Integer KDIM0, sctl::Integer KDIM1, sctl::Integer HedgehogOrder> template <sctl::Integer IORD> void SingularCorrection<Real,KDIM0,KDIM1,HedgehogOrder>::SetupTarget(sctl::Long trg, const sctl::Vector<Real>& SrcCoord, const sctl::Vector<Real>& SrcGrad, const KernelFunction<Real,COORD_DIM,KDIM0,KDIM1>& ker, Real normal_orient, sctl::Vector<Real>& work_buff) {
+template <class Real, sctl::Integer KDIM0, sctl::Integer KDIM1, sctl::Integer HedgehogOrder> template <sctl::Integer IORD> void SingularCorrection<Real,KDIM0,KDIM1,HedgehogOrder>::SetupTarget(sctl::Long trg, const sctl::Vector<Real>& SrcCoord, const sctl::Vector<Real>& SrcGrad, const KernelFunction<Real,COORD_DIM,KDIM0,KDIM1>& ker, Real normal_orient, const bool density_area, sctl::Vector<Real>& work_buff) {
   const sctl::Long Nt = Nt_, Np = Np_, t = trg_t_[trg], p = trg_p_[trg];
 
   const Precomp& tables = *tables_;
@@ -687,10 +693,10 @@ template <class Real, sctl::Integer KDIM0, sctl::Integer KDIM1, sctl::Integer He
   { // Subtract singular part from U
     { // Subtract singular part from U
       ker.BuildMatrix(G, Gn, TrgCoord, MGrid);
-      for (sctl::Integer k0 = 0; k0 < KDIM0; k0++) { // apply weights (Ga * Gpou)
+      for (sctl::Integer k0 = 0; k0 < KDIM0; k0++) { // apply weights (Ga * Gpou, and Ga at the end for density_area)
         for (sctl::Integer k1 = 0; k1 < KDIM1; k1++) {
           for (sctl::Long i = 0; i < Ngrid; i++) {
-            MGrid[k0 * Ngrid + i][k1] *= Ga[i] * Gpou_[i];
+            MGrid[k0 * Ngrid + i][k1] *= (density_area ? 1 : Ga[i]) * Gpou_[i];
           }
         }
       }
@@ -699,10 +705,10 @@ template <class Real, sctl::Integer KDIM0, sctl::Integer KDIM1, sctl::Integer He
       sctl::Matrix<Real> MPolar(KDIM0 * Npolar, KDIM1 * HedgehogOrder_, work_buff.begin() + (Ngrid+VecLen+Npolar)*(COORD_DIM*4+1), false);
 
       ker.BuildMatrix(P, Pn, TrgCoordPolar, MPolar); // MPolar <-- ker(P, Pn, TrgCoordPolar)
-      for (sctl::Integer k0 = 0; k0 < KDIM0; k0++) { // MPolar <-- Mpolar * Pa * Ppou
+      for (sctl::Integer k0 = 0; k0 < KDIM0; k0++) { // MPolar <-- Mpolar * Pa * Ppou (without Pa for density_area)
         for (sctl::Integer j = 0; j < KDIM1*HedgehogOrder_; j++) {
           for (sctl::Long i = 0; i < Npolar; i++) {
-            MPolar[k0 * Npolar + i][j] *= Pa[i] * Ppou_[i];
+            MPolar[k0 * Npolar + i][j] *= (density_area ? 1 : Pa[i]) * Ppou_[i];
           }
         }
       }
@@ -771,6 +777,14 @@ template <class Real, sctl::Integer KDIM0, sctl::Integer KDIM1, sctl::Integer He
             for (sctl::Integer m = 0; m < NU; m++) FMA(ai, uv[m], IVec::Load(&R[m * IVecLen])).Store(&R[m * IVecLen]);
           }
         }
+      }
+    }
+  }
+
+  if (density_area) { // the weights of the density times the area element, applied to the density
+    for (sctl::Integer k0 = 0; k0 < KDIM0; k0++) {
+      for (sctl::Long i = 0; i < Ngrid; i++) {
+        for (sctl::Integer k1 = 0; k1 < KDIM1; k1++) MGrid[k0 * Ngrid + i][k1] *= Ga[i];
       }
     }
   }

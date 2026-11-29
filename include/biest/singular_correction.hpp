@@ -6,12 +6,26 @@
 #define _SINGULAR_CORRECTION_HPP_
 
 #include <algorithm>
+#include <complex>
 #include <memory>
+#include <optional>
 
+#include <biest/cached_fft.hpp>
 #include <biest/kernel.hpp>
 #include <sctl.hpp>
 
 namespace biest {
+
+/**
+ * The interpolation of the surface to the polar grids of the singular quadrature: chosen by its estimated cost,
+ * Lagrange interpolation from the patch of each target, or Fourier interpolation for all the targets at once (see
+ * SingularCorrection::Setup()).
+ */
+enum class PolarInterp {
+  Auto,
+  Lagrange,
+  Fourier
+};
 
 /**
  * The singular quadrature (see Singular quadrature in the documentation): the quadrature grid, the surface grid
@@ -32,7 +46,299 @@ struct SingularQuadParams {
   sctl::Integer upsample_t = 0; ///< toroidal upsampling factor of the quadrature grid
   sctl::Integer upsample_p = 0; ///< poloidal upsampling factor of the quadrature grid
   bool interp_density_area = false; ///< interpolate the density times the area element, instead of the density
+  PolarInterp interp = PolarInterp::Auto; ///< interpolation of the surface to the polar grids
 };
+
+namespace detail_singcorr {
+
+  /**
+   * Fourier interpolation of a surface, given on a periodic Nt x Np grid, to the points of the target grid (every
+   * skip_t-th row and skip_p-th column of that grid) all shifted by the same offset, by one inverse FFT on the target
+   * grid. For a surface of F field periods, with phi = 2 pi t / Nt for the grid row t, x + i y = w e^{i m phi}, where w
+   * and z have only toroidal frequencies that are multiples of F, and are periodic in a field period: the FFTs are on
+   * the first 1/F of the target grid. It holds the Fourier coefficients of the surface in scratch memory, and lives on
+   * the stack.
+   */
+  template <class Real> class FourierShift {
+    using Cplx = std::complex<Real>;
+
+  public:
+
+    /**
+     * Set up the Fourier coefficients of the surface X (in SoA order), for the targets in the first Mt rows of the
+     * target grid, for a surface of F field periods (see SingularCorrection::Setup()): F divides Nt / (skip_t Mt). Of
+     * the coefficients of x + i y, those of the toroidal frequencies in the class modulo F of the largest one are used
+     * (m in that class), and of those of z, the multiples of F.
+     */
+    FourierShift(const sctl::Vector<Real>& X, sctl::Long Nt, sctl::Long Np, sctl::Long skip_t, sctl::Long skip_p, sctl::Long Mt, sctl::Integer F);
+
+    /**
+     * Returns false if the surface has frequencies at the Nyquist frequencies of the grid, at which its interpolant is
+     * not determined; Eval() is then not available.
+     */
+    bool Valid() const { return valid_; }
+
+    /**
+     * Returns the points of each inverse FFT.
+     */
+    sctl::Long GridPoints() const { return Me_ * Npg_; }
+
+    /**
+     * Returns the Fourier coefficients of each field.
+     */
+    sctl::Long Coefficients() const { return (2 * Kt_ + 1) * (2 * Kp_ + 1); }
+
+    /**
+     * For each of the Noff offsets j, of offset[2j] rows and offset[2j+1] columns of the Nt x Np grid, and each target
+     * i from trg0 to trg1 (the index in the target grid, in row-major order), sets V[((i - trg0) * Noff + j) * 9 + c]
+     * for c = 0 to 2 to the coordinates of the shifted point relative to the target, and for c = 3 to 8 to the
+     * derivatives there with respect to the row and column of the Nt x Np grid, in the order of SurfaceOp::Grad2D().
+     */
+    void Eval(sctl::Iterator<Real> V, sctl::ConstIterator<Real> offset, sctl::Long Noff, const sctl::Vector<Real>& X, sctl::Long trg0, sctl::Long trg1) const;
+
+  private:
+
+    static sctl::Long Mod(const sctl::Long a, const sctl::Long n) { return ((a % n) + n) % n; }
+
+    // The frequency, from -n/2 to n/2, of the index k of a transform of n points
+    static sctl::Long Freq(const sctl::Long k, const sctl::Long n) { return (2 * k <= n ? k : k - n); }
+
+    sctl::Long Nt_, Np_, skip_t_, skip_p_, Mt_;
+    sctl::ScratchBuf<Real> C_; // the normalized complex Fourier coefficients of x + i y, and then of z
+    sctl::Long Me_, Npg_; // the rows and columns of the first 1/F of the target grid
+    sctl::Integer F_, m_;
+    sctl::Long Kt_, Kp_; // the frequencies kept: k of w and z (of toroidal frequency F k) with |k| <= Kt, and |l| <= Kp
+    bool valid_;
+  };
+
+  template <class Real> FourierShift<Real>::FourierShift(const sctl::Vector<Real>& X, const sctl::Long Nt, const sctl::Long Np, const sctl::Long skip_t, const sctl::Long skip_p, const sctl::Long Mt, const sctl::Integer F) : Nt_(Nt), Np_(Np), skip_t_(skip_t), skip_p_(skip_p), Mt_(Mt), C_(4 * Nt * Np), Me_(Nt / (skip_t * F)), Npg_(Np / skip_p), F_(F) {
+    const sctl::Long N = Nt * Np;
+    SCTL_ASSERT(X.Dim() == 3 * N && Nt % (skip_t * Mt) == 0 && Np % skip_p == 0 && F > 0 && (Nt / (skip_t * Mt)) % F == 0);
+
+    const sctl::Integer Nthread = omp_get_max_threads();
+
+    { // Set C_: the transforms of the rows and then of the columns of the two fields, B at a time by each thread, as in
+      // surface_op.txx
+      constexpr sctl::Long B = 8;
+      const sctl::FFT<Real>& frow = detail_fft::CachedFFT<Real>(sctl::FFT_Type::C2C, B, Np);
+      const sctl::FFT<Real>& fcol = detail_fft::CachedFFT<Real>(sctl::FFT_Type::C2C, B, Nt);
+      sctl::omp_par::parallel_for((2 * Nt + B - 1) / B, [this,&X,&frow,Nt,Np,N](const sctl::Long b) { // rows r, of the field r / Nt
+        sctl::ScratchBuf<Real> a_buf(B * Np * 2), c_buf(B * Np * 2);
+        sctl::Vector<Real> a(a_buf), c(c_buf);
+        for (sctl::Long i = 0; i < B; i++) {
+          const sctl::Long r = b * B + i, t = r % Nt;
+          for (sctl::Long l = 0; l < Np; l++) {
+            a[(i * Np + l) * 2 + 0] = (r < Nt ? X[0 * N + t * Np + l] : (r < 2 * Nt ? X[2 * N + t * Np + l] : 0));
+            a[(i * Np + l) * 2 + 1] = (r < Nt ? X[1 * N + t * Np + l] : 0);
+          }
+        }
+        frow.Execute(a, c, false);
+        for (sctl::Long i = 0; i < B && b * B + i < 2 * Nt; i++) {
+          for (sctl::Long l = 0; l < 2 * Np; l++) C_[(b * B + i) * Np * 2 + l] = c[i * Np * 2 + l];
+        }
+      });
+      const Real scale = 1 / (Real)N;
+      sctl::omp_par::parallel_for((2 * Np + B - 1) / B, [this,&fcol,Nt,Np,scale](const sctl::Long b) { // columns q, of the field q / Np
+        sctl::ScratchBuf<Real> a_buf(B * Nt * 2), c_buf(B * Nt * 2);
+        sctl::Vector<Real> a(a_buf), c(c_buf);
+        const auto index = [Nt,Np](const sctl::Long q, const sctl::Long t) { return ((q / Np * Nt + t) * Np + q % Np) * 2; };
+        for (sctl::Long i = 0; i < B; i++) {
+          const sctl::Long q = b * B + i;
+          for (sctl::Long t = 0; t < Nt; t++) {
+            a[(i * Nt + t) * 2 + 0] = (q < 2 * Np ? C_[index(q, t) + 0] : 0);
+            a[(i * Nt + t) * 2 + 1] = (q < 2 * Np ? C_[index(q, t) + 1] : 0);
+          }
+        }
+        fcol.Execute(a, c, false);
+        for (sctl::Long i = 0; i < B && b * B + i < 2 * Np; i++) {
+          for (sctl::Long t = 0; t < Nt; t++) {
+            C_[index(b * B + i, t) + 0] = c[(i * Nt + t) * 2 + 0] * scale;
+            C_[index(b * B + i, t) + 1] = c[(i * Nt + t) * 2 + 1] * scale;
+          }
+        }
+      });
+    }
+    const auto abs2 = [this](const sctl::Long i) { return C_[2 * i] * C_[2 * i] + C_[2 * i + 1] * C_[2 * i + 1]; };
+
+    // The largest coefficient of x + i y of each class of toroidal frequencies modulo F, and then of z; m_, the class
+    // of the largest; and rounding errors: coefficients below 16 eps times the largest of their field (the largest
+    // coefficient at frequencies of the grid that the surface does not have was 0.35 to 1.2 eps for grids of 4000 to
+    // 3.2 million points)
+    Real thrU, thrZ;
+    {
+      sctl::ScratchBuf<Real> part(Nthread * (F + 1)); // of the rows of each thread
+      sctl::omp_par::parallel_for(Nthread, [&part,&abs2,Nthread,Nt,Np,N,F](const sctl::Long tid) {
+        const sctl::Iterator<Real> c = part.begin() + tid * (F + 1);
+        for (sctl::Integer r = 0; r <= F; r++) c[r] = 0;
+        for (sctl::Long k = Nt * tid / Nthread; k < Nt * (tid + 1) / Nthread; k++) {
+          const sctl::Long r = Mod(Freq(k, Nt), F);
+          for (sctl::Long l = 0; l < Np; l++) {
+            c[r] = std::max<Real>(c[r], abs2(k * Np + l));
+            c[F] = std::max<Real>(c[F], abs2(N + k * Np + l));
+          }
+        }
+      });
+      sctl::ScratchBuf<Real> cls(F + 1);
+      for (sctl::Integer r = 0; r <= F; r++) {
+        cls[r] = 0;
+        for (sctl::Integer tid = 0; tid < Nthread; tid++) cls[r] = std::max<Real>(cls[r], part[tid * (F + 1) + r]);
+      }
+      m_ = (sctl::Integer)(std::max_element(cls.begin(), cls.begin() + F) - cls.begin());
+      const Real rel = 16 * sctl::machine_eps<Real>();
+      thrU = cls[m_] * rel * rel;
+      thrZ = cls[F] * rel * rel;
+    }
+
+    { // Set Kt_, Kp_, valid_: the band of the coefficients that are not rounding errors, of w and of z (of toroidal
+      // frequency F k), none at the Nyquist frequencies
+      sctl::ScratchBuf<sctl::Long> part(Nthread * 3); // Kt, Kp and valid of the rows of each thread
+      sctl::omp_par::parallel_for(Nthread, [this,&part,&abs2,Nthread,Nt,Np,N,thrU,thrZ](const sctl::Long tid) {
+        sctl::Long Kt = 0, Kp = 0, valid = 1;
+        for (sctl::Long k = Nt * tid / Nthread; k < Nt * (tid + 1) / Nthread; k++) {
+          const sctl::Long kt = Freq(k, Nt);
+          for (sctl::Long l = 0; l < Np; l++) {
+            const sctl::Long lp = Freq(l, Np);
+            const bool w_kept = (Mod(kt - m_, F_) == 0 && abs2(k * Np + l) > thrU);
+            const bool z_kept = (Mod(kt, F_) == 0 && abs2(N + k * Np + l) > thrZ);
+            if (!w_kept && !z_kept) continue;
+            if (2 * std::abs(kt) >= Nt || 2 * std::abs(lp) >= Np) valid = 0;
+            if (w_kept) Kt = std::max<sctl::Long>(Kt, std::abs((kt - m_) / F_));
+            if (z_kept) Kt = std::max<sctl::Long>(Kt, std::abs(kt / F_));
+            Kp = std::max<sctl::Long>(Kp, std::abs(lp));
+          }
+        }
+        part[tid * 3 + 0] = Kt;
+        part[tid * 3 + 1] = Kp;
+        part[tid * 3 + 2] = valid;
+      });
+      Kt_ = 0;
+      Kp_ = 0;
+      valid_ = true;
+      for (sctl::Integer tid = 0; tid < Nthread; tid++) {
+        Kt_ = std::max<sctl::Long>(Kt_, part[tid * 3 + 0]);
+        Kp_ = std::max<sctl::Long>(Kp_, part[tid * 3 + 1]);
+        valid_ = (valid_ && part[tid * 3 + 2]);
+      }
+    }
+  }
+
+  template <class Real> void FourierShift<Real>::Eval(const sctl::Iterator<Real> V, const sctl::ConstIterator<Real> offset, const sctl::Long Noff, const sctl::Vector<Real>& X, const sctl::Long trg0, const sctl::Long trg1) const {
+    // The fields of each inverse FFT, for one offset: the shift of w from the target; the derivatives of w; the shift of
+    // z with the derivative of z along the rows as its imaginary part (both real); and the derivative of z along the
+    // columns
+    constexpr sctl::Integer NF = 5;
+    const sctl::Long M = Me_ * Npg_, Nk = 2 * Kt_ + 1, Nl = 2 * Kp_ + 1, N = Nt_ * Np_;
+    SCTL_ASSERT(valid_ && 0 <= trg0 && trg0 <= trg1 && trg1 <= Mt_ * Npg_);
+    const Real two_pi = 2 * sctl::const_pi<Real>();
+    const sctl::FFT<Real>& ifft = detail_fft::CachedFFT<Real>(sctl::FFT_Type::C2C_INV, NF, Me_, Npg_);
+    const auto expi = [](const Real a, Cplx& e, Cplx& em1) { // e^{i a} and e^{i a} - 1, the latter without cancellation
+      const Real s = sctl::sin<Real>(a / 2);
+      e = Cplx(sctl::cos<Real>(a), sctl::sin<Real>(a));
+      em1 = Cplx(-2 * s * s, e.imag());
+    };
+    const auto get = [](const sctl::ConstIterator<Real> A, const sctl::Long i) { return Cplx(A[2 * i], A[2 * i + 1]); };
+
+    // Of the toroidal frequency k - Kt: the rows in C_ of w and of z, and that of the FFT; of the poloidal frequency
+    // l - Kp (none at or above the Nyquist frequency): the columns in C_ and in the FFT. The row is -1 for a frequency at
+    // or above the Nyquist frequency of the Nt rows: at it, a rounding error (see Valid()); above it, an alias of a
+    // frequency below it, whose coefficient is already counted.
+    sctl::ScratchBuf<sctl::Long> kw(Nk), kz(Nk), kf(Nk), lc(Nl), lf(Nl);
+    for (sctl::Long k = 0; k < Nk; k++) {
+      const sctl::Long ktw = m_ + F_ * (k - Kt_), ktz = F_ * (k - Kt_);
+      kw[k] = (2 * std::abs(ktw) < Nt_ ? Mod(ktw, Nt_) : -1);
+      kz[k] = (2 * std::abs(ktz) < Nt_ ? Mod(ktz, Nt_) : -1);
+      kf[k] = Mod(k - Kt_, Me_);
+    }
+    for (sctl::Long l = 0; l < Nl; l++) {
+      lc[l] = Mod(l - Kp_, Np_);
+      lf[l] = Mod(l - Kp_, Npg_);
+    }
+
+    sctl::ScratchBuf<Real> E0(2 * Mt_); // e^{i m phi} of the target rows
+    for (sctl::Long r = 0; r < Mt_; r++) {
+      const Real a = two_pi * m_ * (r * skip_t_) / Nt_;
+      E0[2 * r + 0] = sctl::cos<Real>(a);
+      E0[2 * r + 1] = sctl::sin<Real>(a);
+    }
+
+    const sctl::Integer Nthread = omp_get_max_threads();
+    sctl::omp_par::parallel_for(Nthread, [this,Nthread,Noff,M,Nk,Nl,N,two_pi,&ifft,&expi,&get,&kw,&kz,&kf,&lc,&lf,&E0,offset,V,&X,trg0,trg1](const sctl::Long tid) {
+      sctl::ScratchBuf<Real> Fin_buf(NF * M * 2), Fout_buf(NF * M * 2), ab(4 * (Nk + Nl));
+      sctl::Vector<Real> Fin(Fin_buf), Fout(Fout_buf);
+      const sctl::Iterator<Real> a = ab.begin(), am1 = a + 2 * Nk, b = am1 + 2 * Nk, bm1 = b + 2 * Nl;
+      const auto set = [](const sctl::Iterator<Real> A, const sctl::Long i, const Cplx v) {
+        A[2 * i + 0] = v.real();
+        A[2 * i + 1] = v.imag();
+      };
+      const auto add = [&Fin,M](const sctl::Integer f, const sctl::Long i, const Cplx v) {
+        Fin[2 * (f * M + i) + 0] += v.real();
+        Fin[2 * (f * M + i) + 1] += v.imag();
+      };
+      const auto out = [&Fout,M](const sctl::Integer f, const sctl::Long i) { return Cplx(Fout[2 * (f * M + i)], Fout[2 * (f * M + i) + 1]); };
+      for (sctl::Long j = Noff * tid / Nthread; j < Noff * (tid + 1) / Nthread; j++) {
+        const Real dt = offset[2 * j], dp = offset[2 * j + 1];
+        for (sctl::Long k = 0; k < Nk; k++) {
+          Cplx e, em1;
+          expi(two_pi * F_ * (k - Kt_) * dt / Nt_, e, em1);
+          set(a, k, e);
+          set(am1, k, em1);
+        }
+        for (sctl::Long l = 0; l < Nl; l++) {
+          Cplx e, em1;
+          expi(two_pi * (l - Kp_) * dp / Np_, e, em1);
+          set(b, l, e);
+          set(bm1, l, em1);
+        }
+
+        Fin = 0;
+        for (sctl::Long k = 0; k < Nk; k++) {
+          const Real kt = two_pi * F_ * (k - Kt_) / Nt_;
+          const Cplx ak = get(a, k), am1k = get(am1, k);
+          for (sctl::Long l = 0; l < Nl; l++) {
+            const sctl::Long i = kf[k] * Npg_ + lf[l];
+            const Real kp = two_pi * (l - Kp_) / Np_;
+            const Cplx e = ak * get(b, l), em1 = am1k * get(b, l) + get(bm1, l);
+            if (kw[k] >= 0) {
+              const Cplx w = get(C_.begin(), kw[k] * Np_ + lc[l]), we = w * e;
+              add(0, i, w * em1);
+              add(1, i, Cplx(0, kt) * we);
+              add(2, i, Cplx(0, kp) * we);
+            }
+            if (kz[k] >= 0) {
+              const Cplx z = get(C_.begin(), N + kz[k] * Np_ + lc[l]), ze = z * e;
+              add(3, i, z * em1 - kt * ze);
+              add(4, i, Cplx(0, kp) * ze);
+            }
+          }
+        }
+        ifft.Execute(Fin, Fout, false);
+
+        // x + i y = w e^{i m phi}: its shift e^{i m phi0} (e^{i m dphi} dw + (e^{i m dphi} - 1) w0), and its derivatives
+        Cplx Ed, Edm1;
+        expi(two_pi * m_ * dt / Nt_, Ed, Edm1);
+        const Real mt = two_pi * m_ / Nt_;
+        for (sctl::Long i = trg0; i < trg1; i++) {
+          const sctl::Long g = (i / Npg_) * skip_t_ * Np_ + (i % Npg_) * skip_p_;
+          const Cplx u0(X[0 * N + g], X[1 * N + g]), e0 = get(E0.begin(), i / Npg_), ee = e0 * Ed;
+          const Cplx dw = out(0, i), wn = u0 * std::conj(e0) + dw;
+          const Cplx du = ee * dw + Edm1 * u0, ut = (out(1, i) + Cplx(0, mt) * wn) * ee, up = out(2, i) * ee;
+          const Cplx z = out(3, i);
+          const sctl::Iterator<Real> v = V + ((i - trg0) * Noff + j) * 9;
+          v[0] = du.real();
+          v[1] = du.imag();
+          v[2] = z.real();
+          v[3] = ut.real();
+          v[4] = up.real();
+          v[5] = ut.imag();
+          v[6] = up.imag();
+          v[7] = z.imag();
+          v[8] = out(4, i).real();
+        }
+      }
+    });
+  }
+
+}
 
 /**
  * The singular-quadrature corrections at the targets on one surface: for each target, the weights on the patch of the
@@ -134,6 +440,9 @@ template <class Real, sctl::Integer KDIM0, sctl::Integer KDIM1, sctl::Integer He
      * Set up the corrections at the targets, in the memory of the earlier setup when it is no larger.
      *
      * @param[in] params the quadrature at the targets, every value given (the upsampling factors are not used).
+     * Fourier interpolation of the surface to the polar grids (see PolarInterp) needs targets that are every st-th row
+     * and sp-th column of the first rows of their grid, and a surface without frequencies at the Nyquist frequencies
+     * of its grid; else the Lagrange interpolation is used.
      *
      * @param[in] skip_t, skip_p the targets are on the grid of every skip_t-th point of the surface grid in the
      * toroidal direction and every skip_p-th in the poloidal one.
@@ -149,8 +458,18 @@ template <class Real, sctl::Integer KDIM0, sctl::Integer KDIM1, sctl::Integer He
      * @param[in] normal_orient the orientation of the normal, 1 or -1 (see SurfaceOp::SurfNormalAreaElem()).
      *
      * @param[in] trg_idx the targets: indices of points of the (Nt/skip_t) x (Np/skip_p) grid.
+     *
+     * @param[in] NFP the field periods of the surface: it is invariant under the rotation by 2 pi / NFP about the
+     * z-axis that maps the grid row t to row t + Nt / NFP. Fourier interpolation uses them if the targets are on the
+     * first 1/NFP of their grid, or a fraction of it.
      */
-    void Setup(const SingularQuadParams& params, sctl::Long skip_t, sctl::Long skip_p, sctl::Long Nt, sctl::Long Np, const sctl::Vector<Real>& Xsrc, const sctl::Vector<Real>& dXsrc, const KernelFunction<Real,COORD_DIM,KDIM0,KDIM1>& ker, Real normal_orient, const sctl::Vector<sctl::Long>& trg_idx);
+    void Setup(const SingularQuadParams& params, sctl::Long skip_t, sctl::Long skip_p, sctl::Long Nt, sctl::Long Np, const sctl::Vector<Real>& Xsrc, const sctl::Vector<Real>& dXsrc, const KernelFunction<Real,COORD_DIM,KDIM0,KDIM1>& ker, Real normal_orient, const sctl::Vector<sctl::Long>& trg_idx, sctl::Integer NFP);
+
+    /**
+     * Returns the interpolation of the surface to the polar grids of the last Setup(): PolarInterp::Lagrange or
+     * PolarInterp::Fourier.
+     */
+    PolarInterp Interp() const { return interp_; }
 
     /**
      * Add the corrections for the density F on the Nt x Np grid to the potential U at the targets, in SoA order.
@@ -162,8 +481,10 @@ template <class Real, sctl::Integer KDIM0, sctl::Integer KDIM1, sctl::Integer He
   private:
 
     // The corrections of local target i, for the interpolation order IORD (0 for the order of the tables below
-    // MAX_INTERP_ORDER), and density_area as SingularQuadParams::interp_density_area
-    template <sctl::Integer IORD> void SetupTarget(sctl::Long i, const sctl::Vector<Real>& SrcCoord, const sctl::Vector<Real>& SrcGrad, const KernelFunction<Real,COORD_DIM,KDIM0,KDIM1>& ker, Real normal_orient, bool density_area, sctl::Vector<Real>& work_buffer);
+    // MAX_INTERP_ORDER). Pc: the coordinates relative to the target and the derivatives at its coarse nodes (see
+    // detail_singcorr::FourierShift::Eval()), or empty for the Lagrange interpolation from its patch; density_area as
+    // SingularQuadParams::interp_density_area.
+    template <sctl::Integer IORD> void SetupTarget(sctl::Long i, const sctl::Vector<Real>& SrcCoord, const sctl::Vector<Real>& SrcGrad, const sctl::Vector<Real>& Pc, const KernelFunction<Real,COORD_DIM,KDIM0,KDIM1>& ker, Real normal_orient, bool density_area, sctl::Vector<Real>& work_buffer);
 
     static void SetPatch(sctl::Vector<Real>& out, sctl::Long t0, sctl::Long p0, const sctl::Vector<Real>& in, sctl::Long Nt, sctl::Long Np, sctl::Integer PATCH_DIM);
 
@@ -172,6 +493,7 @@ template <class Real, sctl::Integer KDIM0, sctl::Integer KDIM1, sctl::Integer He
     sctl::Long Nt_, Np_, Ntrg_, trg_dsp_; // the grid, and the targets of all the processes, of which the local ones are trg_dsp_ onwards
     sctl::Vector<sctl::Long> trg_t_, trg_p_; // the grid point of each local target
     sctl::Vector<Real> MGrid_; // the corrections of each local target (see Precomp)
+    PolarInterp interp_; // the interpolation of the surface to the polar grids of the setup
 };
 
 template <class Real, sctl::Integer KDIM0, sctl::Integer KDIM1, sctl::Integer HedgehogOrder> SingularCorrection<Real,KDIM0,KDIM1,HedgehogOrder>::Precomp::Precomp(const SingularQuadParams& params_) : params(params_) {
@@ -345,7 +667,7 @@ template <class Real, sctl::Integer KDIM0, sctl::Integer KDIM1, sctl::Integer He
   }
 }
 
-template <class Real, sctl::Integer KDIM0, sctl::Integer KDIM1, sctl::Integer HedgehogOrder> SingularCorrection<Real,KDIM0,KDIM1,HedgehogOrder>::SingularCorrection(const sctl::Comm& comm) : comm_(comm), Nt_(0), Np_(0), Ntrg_(0), trg_dsp_(0) {}
+template <class Real, sctl::Integer KDIM0, sctl::Integer KDIM1, sctl::Integer HedgehogOrder> SingularCorrection<Real,KDIM0,KDIM1,HedgehogOrder>::SingularCorrection(const sctl::Comm& comm) : comm_(comm), Nt_(0), Np_(0), Ntrg_(0), trg_dsp_(0), interp_(PolarInterp::Lagrange) {}
 
 template <class Real, sctl::Integer KDIM0, sctl::Integer KDIM1, sctl::Integer HedgehogOrder> SingularQuadParams SingularCorrection<Real,KDIM0,KDIM1,HedgehogOrder>::QuadParams(const Real tol, const Real cond) {
   Real digits = std::max<Real>(1, -sctl::log<Real>(tol) / sctl::log<Real>(10));
@@ -452,7 +774,7 @@ template <class Real, sctl::Integer KDIM0, sctl::Integer KDIM1, sctl::Integer He
   }
 }
 
-template <class Real, sctl::Integer KDIM0, sctl::Integer KDIM1, sctl::Integer HedgehogOrder> void SingularCorrection<Real,KDIM0,KDIM1,HedgehogOrder>::Setup(const SingularQuadParams& params, sctl::Long skip_t, sctl::Long skip_p, sctl::Long Nt, sctl::Long Np, const sctl::Vector<Real>& Xsrc, const sctl::Vector<Real>& dXsrc, const KernelFunction<Real,COORD_DIM,KDIM0,KDIM1>& ker, Real normal_orient, const sctl::Vector<sctl::Long>& trg_idx) {
+template <class Real, sctl::Integer KDIM0, sctl::Integer KDIM1, sctl::Integer HedgehogOrder> void SingularCorrection<Real,KDIM0,KDIM1,HedgehogOrder>::Setup(const SingularQuadParams& params, sctl::Long skip_t, sctl::Long skip_p, sctl::Long Nt, sctl::Long Np, const sctl::Vector<Real>& Xsrc, const sctl::Vector<Real>& dXsrc, const KernelFunction<Real,COORD_DIM,KDIM0,KDIM1>& ker, Real normal_orient, const sctl::Vector<sctl::Long>& trg_idx, const sctl::Integer NFP) {
   if (!tables_ || tables_->params.patch_rad != params.patch_rad || tables_->params.rad_nodes != params.rad_nodes || tables_->params.ang_nodes != params.ang_nodes) {
     tables_ = nullptr; // the old tables freed before the new ones are built
     tables_ = std::make_shared<const Precomp>(params);
@@ -478,22 +800,72 @@ template <class Real, sctl::Integer KDIM0, sctl::Integer KDIM1, sctl::Integer He
   }
   MGrid_.ReInit(Nloc * KDIM1 * T.Kp);
 
+  // The targets, if they are every st-th row and sp-th column of the first Mt rows of the target grid (else Mt = 0)
+  sctl::Long st = 1, sp = 1, Mt = 0;
+  if (Ntrg_) { // Set st, sp, Mt
+    const sctl::Long Ntg = Nt / skip_t, Npg = Np / skip_p;
+    sp = (Ntrg_ > 1 ? trg_idx[1] - trg_idx[0] : 1);
+    if (sp > 0 && Npg % sp == 0 && Ntrg_ % (Npg / sp) == 0) {
+      const sctl::Long Npt = Npg / sp, Mt0 = Ntrg_ / Npt;
+      st = (Mt0 > 1 ? trg_idx[Npt] / Npg : 1);
+      bool grid = (st > 0 && Ntg % (st * Mt0) == 0);
+      for (sctl::Long i = 0; i < Ntrg_ && grid; i++) grid = (trg_idx[i] == (i / Npt) * st * Npg + (i % Npt) * sp);
+      if (grid) Mt = Mt0;
+    }
+  }
+
+  // Fourier interpolation of the surface to the polar grids, for all the targets at once, if params.interp gives it,
+  // or if its estimated time is less than that of the Lagrange interpolation at each target of the process with the
+  // most: in ns on one core, from measurements on AMD EPYC 9474F, the Lagrange interpolation of the 9 fields at 39
+  // Gflop/s; the setup of the Fourier coefficients (2 complex FFTs of the Nt x Np grid at 12 Gflop/s and 10 ns for each
+  // point), and for each coarse node, 5 complex inverse FFTs of M points at 12 Gflop/s, 6 ns for each of the Nc Fourier
+  // coefficients and 4 ns for each value at a target. Every process computes the FFTs of all the targets. The FFTs
+  // have at least Ntrg_ points, which bounds that time from below before the setup of the FFTs.
+  const double Nloc_max = (double)((Ntrg_ + np - 1) / np), P = (double)T.INTERP_ORDER;
+  const double t_lagrange = Nloc_max * T.Npc * 9 * 2 * (P * P + P) / 39;
+  const double Ng = (double)(Nt * Np), t_coeff = Ng * (2 * 5 * std::log2(Ng) / 12 + 10);
+  const auto t_fourier = [&T,Nloc_max,t_coeff](const double M, const double Nc) { return t_coeff + T.Npc * (5 * 5 * M * std::log2(M) / 12 + 6 * Nc + 4 * 9 * Nloc_max); };
+  std::optional<detail_singcorr::FourierShift<Real>> fourier;
+  if (Mt && (params.interp == PolarInterp::Fourier || (params.interp == PolarInterp::Auto && t_fourier((double)Ntrg_, 0) < t_lagrange))) {
+    const sctl::Long NFPt = (Nt / skip_t) / (st * Mt); // the field periods of the target grid that the targets are on
+    fourier.emplace(Xsrc, Nt, Np, skip_t * st, skip_p * sp, Mt, (NFP > 0 && NFPt % NFP == 0 ? NFP : 1));
+  }
+  const bool use_fourier = (fourier && fourier->Valid() && (params.interp == PolarInterp::Fourier || t_fourier((double)fourier->GridPoints(), (double)fourier->Coefficients()) < t_lagrange));
+  if (params.interp == PolarInterp::Fourier && !use_fourier) SCTL_WARN("PolarInterp::Fourier is not possible for these targets or this surface; the Lagrange interpolation is used.");
+  interp_ = (use_fourier ? PolarInterp::Fourier : PolarInterp::Lagrange);
+
+  // The coordinates and derivatives at the coarse nodes of each local target, by Fourier interpolation (see SetupTarget())
+  sctl::ScratchBuf<Real> Pc_buf(use_fourier ? Nloc * 9 * T.Npc : 0);
+  if (use_fourier) {
+    sctl::ScratchBuf<Real> offset(2 * T.Npc); // of each coarse node from its target, in rows and columns of the grid
+    for (sctl::Integer i = 0; i < T.RAD_DIM; i++) {
+      const Real r = T.qx[i] * T.PATCH_RAD;
+      for (sctl::Integer j = 0; j < T.Mc[i]; j++) {
+        const Real ang = 2 * sctl::const_pi<Real>() * j / T.Mc[i];
+        offset[2 * (T.Mc_dsp[i] + j) + 0] = r * sctl::cos<Real>(ang);
+        offset[2 * (T.Mc_dsp[i] + j) + 1] = r * sctl::sin<Real>(ang);
+      }
+    }
+    fourier->Eval(Pc_buf.begin(), offset.begin(), T.Npc, Xsrc, a, b);
+  }
+
   const sctl::Integer Nthread = omp_get_max_threads();
   const bool density_area = params.interp_density_area;
-  sctl::omp_par::parallel_for(Nthread, [this,Nloc,Nthread,&Xsrc,&dXsrc,&ker,normal_orient,density_area,&T](const sctl::Long tid) {
+  sctl::omp_par::parallel_for(Nthread, [this,Nloc,Nthread,&Xsrc,&dXsrc,&ker,normal_orient,&T,&Pc_buf,use_fourier,density_area](const sctl::Long tid) {
     // The work buffer of the thread, in its scratch memory, which the next setup uses again (see SurfaceOp::SurfGrad)
     sctl::ScratchBuf<Real> work_buff_buf(T.WorkBuffSize);
     sctl::Vector<Real> work_buff(work_buff_buf, false);
     const sctl::Long i0 = Nloc * (tid + 0) / Nthread;
     const sctl::Long i1 = Nloc * (tid + 1) / Nthread;
     for (sctl::Long i = i0; i < i1; i++) {
-      if (T.INTERP_ORDER == MAX_INTERP_ORDER) SetupTarget<MAX_INTERP_ORDER>(i, Xsrc, dXsrc, ker, normal_orient, density_area, work_buff);
-      else SetupTarget<0>(i, Xsrc, dXsrc, ker, normal_orient, density_area, work_buff);
+      const sctl::Vector<Real> Pc(use_fourier ? 9 * T.Npc : 0, (use_fourier ? Pc_buf.begin() + i * 9 * T.Npc : Pc_buf.begin()), false);
+      if (T.INTERP_ORDER == MAX_INTERP_ORDER) SetupTarget<MAX_INTERP_ORDER>(i, Xsrc, dXsrc, Pc, ker, normal_orient, density_area, work_buff);
+      else SetupTarget<0>(i, Xsrc, dXsrc, Pc, ker, normal_orient, density_area, work_buff);
     }
   });
 }
 
-template <class Real, sctl::Integer KDIM0, sctl::Integer KDIM1, sctl::Integer HedgehogOrder> template <sctl::Integer IORD> void SingularCorrection<Real,KDIM0,KDIM1,HedgehogOrder>::SetupTarget(sctl::Long trg, const sctl::Vector<Real>& SrcCoord, const sctl::Vector<Real>& SrcGrad, const KernelFunction<Real,COORD_DIM,KDIM0,KDIM1>& ker, Real normal_orient, const bool density_area, sctl::Vector<Real>& work_buff) {
+template <class Real, sctl::Integer KDIM0, sctl::Integer KDIM1, sctl::Integer HedgehogOrder> template <sctl::Integer IORD> void SingularCorrection<Real,KDIM0,KDIM1,HedgehogOrder>::SetupTarget(sctl::Long trg, const sctl::Vector<Real>& SrcCoord, const sctl::Vector<Real>& SrcGrad, const sctl::Vector<Real>& Pc, const KernelFunction<Real,COORD_DIM,KDIM0,KDIM1>& ker, Real normal_orient, const bool density_area, sctl::Vector<Real>& work_buff) {
   const sctl::Long Nt = Nt_, Np = Np_, t = trg_t_[trg], p = trg_p_[trg];
 
   const Precomp& tables = *tables_;
@@ -600,7 +972,8 @@ template <class Real, sctl::Integer KDIM0, sctl::Integer KDIM1, sctl::Integer He
     Gg[5 * Ngrid + i] *= invNp;
   }
 
-  { // Lagrange interpolation to the coarse nodes, then trigonometric interpolation to the polar grid
+  { // The values at the coarse nodes (from Pc, or by Lagrange interpolation), then trigonometric interpolation to the
+    // polar grid
     // To coarse node j, the value of a component is a^T W b, for the INTERP_ORDER x INTERP_ORDER window W of its patch
     // values at I_G2P[j] and the 1D weights a, b of W_G2P: the rows of W scaled by a and summed, in vectors, then the
     // dot with b. COORD_DIM components at a time, Ngrid apart in Vin and Npc apart in Vout.
@@ -631,19 +1004,29 @@ template <class Real, sctl::Integer KDIM0, sctl::Integer KDIM1, sctl::Integer He
         }
       }
     };
+    // The coordinates at the coarse nodes to Vp and the derivatives to Vg, Npc apart: those of Pc, or by Lagrange
+    // interpolation
+    const auto coarse_values = [&interp,&Pc,&G,&Gg,Ngrid,Npc](const sctl::Iterator<Real> Vp, const sctl::Iterator<Real> Vg) {
+      if (Pc.Dim()) {
+        for (sctl::Long j = 0; j < Npc; j++) {
+          for (sctl::Integer k = 0; k < COORD_DIM; k++) Vp[k * Npc + j] = Pc[j * 3 * COORD_DIM + k];
+          for (sctl::Integer k = 0; k < 2 * COORD_DIM; k++) Vg[k * Npc + j] = Pc[j * 3 * COORD_DIM + COORD_DIM + k];
+        }
+        return;
+      }
+      interp(Vp, G.begin());
+      interp(Vg, Gg.begin());
+      interp(Vg + COORD_DIM * Npc, Gg.begin() + COORD_DIM * Ngrid);
+    };
     if (!coarse) {
-      interp(P.begin(), G.begin());
-      interp(Pg.begin(), Gg.begin());
-      interp(Pg.begin() + COORD_DIM * Npolar, Gg.begin() + COORD_DIM * Ngrid);
+      coarse_values(P.begin(), Pg.begin());
     } else {
       // The NC = 3*COORD_DIM components on the coarse nodes, then on the polar grid: on circle i, U of the circle times
       // its Mc[i] values (the same values when Mc[i] = ANG_DIM), VecLen rows of U at a time, its columns scaled by the
       // values and summed
       constexpr sctl::Integer NC = 3 * COORD_DIM;
       sctl::ScratchBuf<Real> Vc_buf(NC * Npc);
-      interp(Vc_buf.begin() + COORD_DIM * Npc * 0, G.begin());
-      interp(Vc_buf.begin() + COORD_DIM * Npc * 1, Gg.begin());
-      interp(Vc_buf.begin() + COORD_DIM * Npc * 2, Gg.begin() + COORD_DIM * Ngrid);
+      coarse_values(Vc_buf.begin(), Vc_buf.begin() + COORD_DIM * Npc);
       const auto Vf = [&P,&Pg,Npolar](const sctl::Integer k) { return (k < COORD_DIM ? P.begin() + k * Npolar : Pg.begin() + (k - COORD_DIM) * Npolar); };
       for (sctl::Integer i = 0; i < RAD_DIM; i++) {
         const sctl::Integer M = Mc[i];

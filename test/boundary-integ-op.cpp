@@ -445,11 +445,113 @@ int main(int argc, char** argv) {
       return MaxRelDiff(Sq - Du, u * scal);
     };
     for (const bool density_area : {false, true}) {
+      for (const biest::PolarInterp interp : {biest::PolarInterp::Lagrange, biest::PolarInterp::Fourier}) {
+        biest::SingularQuadParams q;
+        q.interp_density_area = density_area;
+        q.interp = interp;
+        const std::string name = std::string("interp_density_area ") + (density_area ? "on" : "off") + (interp == biest::PolarInterp::Fourier ? ", Fourier" : ", Lagrange") + ": Green's identity, ";
+        res.Check((name + "on the surface").c_str(), green((biest::FieldPeriodBIOp<Real>*)nullptr, q, 0.5), 2e-9);
+        res.Check((name + "interior limit (HedgehogOrder=4)").c_str(), green((biest::FieldPeriodBIOp<Real,4>*)nullptr, q, 1), 5e-8);
+      }
+    }
+  }
+
+  { // The Fourier interpolation to the polar grids: against the Lagrange interpolation; and on a surface of 5 field
+    // periods, against itself on the same surface without them (its field periods not used), for both directions of
+    // the toroidal angle
+    const auto quad_interp = [](const biest::PolarInterp interp) {
       biest::SingularQuadParams q;
-      q.interp_density_area = density_area;
-      const std::string name = std::string("interp_density_area ") + (density_area ? "on" : "off") + ": Green's identity, ";
-      res.Check((name + "on the surface").c_str(), green((biest::FieldPeriodBIOp<Real>*)nullptr, q, 0.5), 2e-9);
-      res.Check((name + "interior limit (HedgehogOrder=4)").c_str(), green((biest::FieldPeriodBIOp<Real,4>*)nullptr, q, 1), 5e-8);
+      q.interp = interp;
+      return q;
+    };
+    { // D[1] = -1/2 on the surface
+      const sctl::Long Nt = 60, Np = 30, N = Nt * Np;
+      sctl::Vector<biest::Surface<Real>> Svec(1);
+      Svec[0] = biest::Surface<Real>(Nt, Np, biest::SurfType::RotatingEllipseWide);
+      sctl::Vector<Real> F(N), U[2];
+      F = 1;
+      for (const sctl::Integer k : {0, 1}) {
+        biest::FieldPeriodBIOp<Real> op(comm);
+        op.SetupSingular(Svec, ker, (Real)1e-10, quad_interp(k ? biest::PolarInterp::Fourier : biest::PolarInterp::Lagrange));
+        op.Eval(U[k], F, 1, Nt, Np);
+      }
+      res.Check("PolarInterp::Fourier: D[1] = -1/2 on the surface", MaxAbs(U[1] + 0.5), 1e-9);
+      res.Check("PolarInterp::Fourier: D[1] against PolarInterp::Lagrange", MaxRelDiff(U[1], U[0]), 1e-12);
+    }
+    for (const sctl::Integer orient : {1, -1}) { // S[f], f = 1 + cos(theta) sin(5 phi) / 2
+      constexpr sctl::Integer NFP = 5;
+      const sctl::Long Nt = 12, Np = 24, N = Nt * Np;
+      sctl::Vector<Real> X(COORD_DIM * N), F(N), F1;
+      for (sctl::Long t = 0; t < Nt; t++) {
+        for (sctl::Long p = 0; p < Np; p++) {
+          const Real phi = orient * 2 * pi * t / (NFP * Nt), theta = 2 * pi * p / Np;
+          const Real R = 2 + 0.5 * sctl::cos<Real>(theta) + 0.1 * sctl::cos<Real>(theta - NFP * phi);
+          X[(0 * Nt + t) * Np + p] = R * sctl::cos<Real>(phi);
+          X[(1 * Nt + t) * Np + p] = R * sctl::sin<Real>(phi);
+          X[(2 * Nt + t) * Np + p] = 0.5 * sctl::sin<Real>(theta) - 0.1 * sctl::sin<Real>(theta - NFP * phi);
+          F[t * Np + p] = 1 + 0.5 * sctl::cos<Real>(theta) * sctl::sin<Real>(NFP * phi);
+        }
+      }
+      for (sctl::Integer k = 0; k < NFP; k++) for (const auto& f : F) F1.PushBack(f);
+      sctl::Vector<biest::Surface<Real>> S5(1), S1(1);
+      S5[0] = biest::Surface<Real>(NFP, Nt, Np, X);
+      S1[0] = biest::Surface<Real>(NFP * Nt, Np, biest::SurfType::None);
+      S1[0].Coord() = S5[0].Coord();
+      const auto& kerS = biest::Laplace3D<Real>::FxU();
+      biest::FieldPeriodBIOp<Real> op5(comm), op1(comm);
+      op5.SetupSingular(S5, kerS, (Real)1e-10, quad_interp(biest::PolarInterp::Fourier));
+      op1.SetupSingular(S1, kerS, (Real)1e-10, quad_interp(biest::PolarInterp::Fourier));
+      sctl::Vector<Real> U5, U1;
+      op5.Eval(U5, F, NFP, Nt, Np);
+      op1.Eval(U1, F1, 1, NFP * Nt, Np);
+      const sctl::Vector<Real> U1_period(N, U1.begin(), false); // at the targets of the first field period
+      res.Check(orient > 0 ? "PolarInterp::Fourier with 5 field periods (toroidal angle increasing) against none" : "PolarInterp::Fourier with 5 field periods (toroidal angle decreasing) against none", MaxRelDiff(U5, U1_period), 1e-12);
+    }
+
+    // SingularCorrection: the interpolation that it uses, and its corrections of S[f] at the targets of the first Mt
+    // rows of the grid of S, for the field periods NFP
+    const auto correction = [&comm,&quad](sctl::Vector<Real>& U, const biest::Surface<Real>& S, const sctl::Long Mt, const sctl::Integer NFP, const biest::PolarInterp interp) {
+      const sctl::Long Nt = S.NTor(), Np = S.NPol(), N = Nt * Np;
+      sctl::Vector<Real> dX, F(N);
+      biest::SurfaceOp<Real>(comm, Nt, Np).Grad2D(dX, S.Coord());
+      sctl::Vector<sctl::Long> trg_idx(Mt * Np);
+      for (sctl::Long i = 0; i < trg_idx.Dim(); i++) trg_idx[i] = i;
+      for (sctl::Long i = 0; i < N; i++) F[i] = 1 + S.Coord()[2 * N + i];
+      biest::SingularQuadParams q = quad;
+      q.interp = interp;
+      biest::SingularCorrection<Real,1,1> corr(comm);
+      corr.Setup(q, 1, 1, Nt, Np, S.Coord(), dX, biest::Laplace3D<Real>::FxU(), 1, trg_idx, NFP);
+      U.ReInit(0);
+      corr(U, F);
+      return corr.Interp();
+    };
+    {
+      const biest::Surface<Real> S(60, 30, biest::SurfType::RotatingEllipseWide);
+      sctl::Vector<Real> UL, UF;
+      const bool lagrange = (correction(UL, S, S.NTor(), 1, biest::PolarInterp::Lagrange) == biest::PolarInterp::Lagrange);
+      const bool fourier = (correction(UF, S, S.NTor(), 1, biest::PolarInterp::Fourier) == biest::PolarInterp::Fourier);
+      res.Check("SingularCorrection: the interpolation that params.interp gives is used", (lagrange && fourier ? 0 : 1), 0);
+      res.Check("SingularCorrection: the corrections of PolarInterp::Fourier against PolarInterp::Lagrange", MaxRelDiff(UF, UL), 1e-9);
+    }
+    for (const sctl::Integer orient : {1, -1}) {
+      constexpr sctl::Integer NFP = 5;
+      const sctl::Long Nt = 12, Np = 24;
+      sctl::Vector<Real> X(COORD_DIM * Nt * Np);
+      for (sctl::Long t = 0; t < Nt; t++) {
+        for (sctl::Long p = 0; p < Np; p++) {
+          const Real phi = orient * 2 * pi * t / (NFP * Nt), theta = 2 * pi * p / Np;
+          const Real R = 2 + 0.5 * sctl::cos<Real>(theta) + 0.1 * sctl::cos<Real>(theta - NFP * phi);
+          X[(0 * Nt + t) * Np + p] = R * sctl::cos<Real>(phi);
+          X[(1 * Nt + t) * Np + p] = R * sctl::sin<Real>(phi);
+          X[(2 * Nt + t) * Np + p] = 0.5 * sctl::sin<Real>(theta) - 0.1 * sctl::sin<Real>(theta - NFP * phi);
+        }
+      }
+      const biest::Surface<Real> S(NFP, Nt, Np, X);
+      sctl::Vector<Real> U5, U1;
+      const bool fourier5 = (correction(U5, S, Nt, NFP, biest::PolarInterp::Fourier) == biest::PolarInterp::Fourier);
+      const bool fourier1 = (correction(U1, S, Nt, 1, biest::PolarInterp::Fourier) == biest::PolarInterp::Fourier);
+      res.Check(orient > 0 ? "SingularCorrection, PolarInterp::Fourier used with and without 5 field periods (increasing)" : "SingularCorrection, PolarInterp::Fourier used with and without 5 field periods (decreasing)", (fourier5 && fourier1 ? 0 : 1), 0);
+      res.Check(orient > 0 ? "SingularCorrection, PolarInterp::Fourier with 5 field periods against none (increasing)" : "SingularCorrection, PolarInterp::Fourier with 5 field periods against none (decreasing)", MaxRelDiff(U5, U1), 1e-12);
     }
   }
 

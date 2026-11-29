@@ -122,6 +122,21 @@ of 0.82 ms, and that of its Hessian 4.6 ms instead of 6.3 ms. Fewer angles, for 
 do as well for a smooth density but not inside GMRES, whose Krylov vectors reach the highest: with half of them, the
 solves in ``test/bie-solvers.cpp`` take 32% more iterations.
 
+The surface (not the density) can instead be interpolated to the coarse nodes by Fourier interpolation, for all the
+targets at once: ``interp`` of ``SingularQuadParams`` is ``PolarInterp::Fourier``, ``PolarInterp::Lagrange``, or
+``PolarInterp::Auto`` (the default), which chooses by an estimate of their times. A coarse node is at the same offset
+:math:`\boldsymbol\delta`, in grid spacings, from every target, so one inverse FFT on the target grid of the Fourier
+coefficients of the surface times :math:`e^{i\mathbf{k}\cdot\boldsymbol\delta}` gives it for all the targets. The
+coordinates relative to the target are computed in that sum, with the factors :math:`e^{i\mathbf{k}\cdot\boldsymbol\delta}-1`,
+so that the nodes near the target lose no digits. With field periods, :math:`x+iy` has toroidal frequencies in only one
+class modulo their number, and :math:`w = (x+iy)\,e^{-im\phi}` and :math:`z` are periodic in a field period, so the FFTs
+are on the targets of one field period. This needs targets on a regular grid, as ``FieldPeriodBIOp`` has them, and gives
+the trigonometric interpolant of the surface exactly; the density is still interpolated by the Lagrange interpolation,
+whose transpose builds the correction weights. On an AMD EPYC 9474F, for the W7-X surface of :math:`250\times 50`
+points and the tolerance :math:`10^{-10}`, the setup of the double layer takes 0.067 s instead of 0.086 s with 96
+threads, and 4.6 s instead of 8.0 s with one. Every process computes the FFTs for all the targets, so with many
+processes for a surface ``Auto`` chooses the Lagrange interpolation.
+
 Precomputed sparse correction
 -----------------------------
 

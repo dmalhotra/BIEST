@@ -2,12 +2,10 @@
 // Author: Dhairya Malhotra
 // SPDX-License-Identifier: Apache-2.0
 
+#include <biest/cached_fft.hpp>
 #include <sctl.hpp>
 #include <omp.h>
 #include <functional>
-#include <map>
-#include <memory>
-#include <tuple>
 
 namespace biest {
 
@@ -17,26 +15,7 @@ namespace biest {
 // again for the next larger team.
 namespace detail_surfop {
 
-  /**
-   * Returns the FFT of howmany 1D transforms of n points of the given type, on one thread. It is set up on the first
-   * call and kept until the program ends, for all callers and all threads: the execution of a plan is thread safe.
-   */
-  template <class Real> const sctl::FFT<Real>& CachedFFT(const sctl::FFT_Type type, const sctl::Long howmany, const sctl::Long n) {
-    using Key = std::tuple<sctl::Integer, sctl::Long, sctl::Long>;
-    static auto* plans = new std::map<Key, std::unique_ptr<sctl::FFT<Real>>>(); // never freed: a plan may be in use until the program ends
-    const sctl::FFT<Real>* fft;
-    #pragma omp critical(BIEST_CachedFFT)
-    {
-      auto& plan = (*plans)[Key((sctl::Integer)type, howmany, n)];
-      if (!plan) {
-        plan.reset(new sctl::FFT<Real>());
-        sctl::StaticArray<sctl::Long,1> dim{n};
-        plan->Setup(type, howmany, sctl::Vector<sctl::Long>(1, dim, false), 1);
-      }
-      fft = plan.get();
-    }
-    return *fft;
-  }
+  using detail_fft::CachedFFT;
 
   constexpr sctl::Long FFT_ROWS = 8; // rows transformed together, by one thread
   constexpr sctl::Long FFT_COLS = 4; // columns transformed together, by one thread: 4 complex values fill 64 bytes

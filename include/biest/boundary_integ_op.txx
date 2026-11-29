@@ -106,8 +106,12 @@ namespace biest {
          * the panels of the potential at the targets of the other surfaces must
          * also resolve, one surface after the other in SoA order, the same
          * number of components for each; not stored.
+         *
+         * @param[in] NFP (optional) the field periods of the surfaces: each is
+         * invariant under the rotation by 2 pi / NFP about the z-axis that maps
+         * its grid row t to row t + Nt / NFP (see SingularCorrection::Setup()).
          */
-        template <class Surface, class Kernel> void SetupSingular(const sctl::Vector<Surface>& Svec, const Kernel& ker, const sctl::Vector<sctl::Vector<sctl::Long>>& trg_idx_ = sctl::Vector<sctl::Vector<sctl::Long>>(), const Real tol = (Real)1e-10, const SingularQuadParams& quad = SingularQuadParams(), const sctl::Vector<Real>& refine = sctl::Vector<Real>());
+        template <class Surface, class Kernel> void SetupSingular(const sctl::Vector<Surface>& Svec, const Kernel& ker, const sctl::Vector<sctl::Vector<sctl::Long>>& trg_idx_ = sctl::Vector<sctl::Vector<sctl::Long>>(), const Real tol = (Real)1e-10, const SingularQuadParams& quad = SingularQuadParams(), const sctl::Vector<Real>& refine = sctl::Vector<Real>(), const sctl::Integer NFP = 1);
 
         /**
          * Evaluate the layer-potential operator. The potential of a surface at
@@ -294,7 +298,7 @@ namespace biest {
       }
     }
 
-    template <class Real, sctl::Integer HedgehogOrder> template <class Surface, class Kernel> void BoundaryIntegralOp<Real,HedgehogOrder>::SetupSingular(const sctl::Vector<Surface>& Svec, const Kernel& ker, const sctl::Vector<sctl::Vector<sctl::Long>>& trg_idx_, const Real tol, const SingularQuadParams& quad, const sctl::Vector<Real>& refine) {
+    template <class Real, sctl::Integer HedgehogOrder> template <class Surface, class Kernel> void BoundaryIntegralOp<Real,HedgehogOrder>::SetupSingular(const sctl::Vector<Surface>& Svec, const Kernel& ker, const sctl::Vector<sctl::Vector<sctl::Long>>& trg_idx_, const Real tol, const SingularQuadParams& quad, const sctl::Vector<Real>& refine, const sctl::Integer NFP) {
       using SingCorr = SingularCorrection<Real,Kernel::Dim(0),Kernel::Dim(1),HedgehogOrder>;
       using KerOp = KernelOp<Kernel::Dim(0),Kernel::Dim(1)>;
       SetupHelper(Svec, ker, trg_idx_, tol, quad);
@@ -315,7 +319,7 @@ namespace biest {
           if (!q.rad_nodes) q.rad_nodes = q0.rad_nodes;
           if (!q.ang_nodes) q.ang_nodes = q0.ang_nodes;
         }
-        singular_correction[i].Setup(q, Nt / Nt0[i], Np / Np0[i], Nt, Np, Xsrc[i], dXsrc[i], ker, normal_orient[i], trg_idx[i]);
+        singular_correction[i].Setup(q, Nt / Nt0[i], Np / Np0[i], Nt, Np, Xsrc[i], dXsrc[i], ker, normal_orient[i], trg_idx[i], NFP);
       }
       SetupCross(Svec, ker, tol, refine);
     }
@@ -540,7 +544,7 @@ namespace biest {
       detail_quadgrid::QuadGrid<SingularCorrection<Real,Kernel::Dim(0),Kernel::Dim(1),HedgehogOrder>>(quad_Nt_[0], quad_Np_[0], S.Coord(), S.NTor(), S.NPol(), tol, quad, std::max<sctl::Long>(S.NTor(), sNt), std::max<sctl::Long>(S.NPol(), sNp), trg_NFP * trg_Nt, trg_Np, comm_, refine, sNt, sNp);
       const sctl::Vector<biest::Surface<Real>> Svec(1, sctl::Ptr2Itr<biest::Surface<Real>>((biest::Surface<Real>*)&S, 1), false); // a view of S
       SetGrids(Svec, trg_NFP);
-      SetupSingular0(ker, tol, quad, sctl::Vector<Real>());
+      SetupSingular0(ker, tol, quad, sctl::Vector<Real>(), 1); // no symmetry assumed
     }
 
     namespace detail_fieldperiod {
@@ -588,7 +592,7 @@ namespace biest {
         sctl::Vector<Real> Rq_(Nr * qcnt[s], Rq.begin() + Nr * qdsp[s], false);
         biest::SurfaceOp<Real>::Resample(Rq_, quad_Nt_[s], quad_Np_[s], sctl::Vector<Real>(Nr * cnt[s], Rf_buf.begin() + Nr * dsp[s], false), Svec[s].NTor(), Svec[s].NPol());
       }
-      SetupSingular0(ker, tol, quad, Rq);
+      SetupSingular0(ker, tol, quad, Rq, NFP);
     }
 
     template <class Real, sctl::Integer HedgehogOrder> void FieldPeriodBIOp<Real,HedgehogOrder>::SetGrids(const sctl::Vector<biest::Surface<Real>>& Svec, const sctl::Integer NFP) {
@@ -706,14 +710,14 @@ namespace biest {
       return N;
     }
 
-    template <class Real, sctl::Integer HedgehogOrder> template <class Kernel> void FieldPeriodBIOp<Real,HedgehogOrder>::SetupSingular0(const Kernel& ker, const Real tol, const SingularQuadParams& quad, const sctl::Vector<Real>& refine) {
+    template <class Real, sctl::Integer HedgehogOrder> template <class Kernel> void FieldPeriodBIOp<Real,HedgehogOrder>::SetupSingular0(const Kernel& ker, const Real tol, const SingularQuadParams& quad, const sctl::Vector<Real>& refine, const sctl::Integer NFP) {
       if (!biop) biop = new BIOp(comm_);
       kdim_[0] = ker.Dim(0);
       kdim_[1] = ker.Dim(1);
       SingularQuadParams q = quad; // on the surfaces resampled to their quadrature grids
       q.upsample_t = 1;
       q.upsample_p = 1;
-      biop->SetupSingular(Svec_, ker, trg_idx_, tol, q, refine); // in the memory of the earlier setup
+      biop->SetupSingular(Svec_, ker, trg_idx_, tol, q, refine, NFP); // in the memory of the earlier setup
     }
 
 }

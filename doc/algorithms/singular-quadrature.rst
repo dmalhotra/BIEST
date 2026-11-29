@@ -126,7 +126,9 @@ The surface (not the density) can instead be interpolated to the coarse nodes by
 targets at once: ``interp`` of ``SingularQuadParams`` is ``PolarInterp::Fourier``, ``PolarInterp::Lagrange``, or
 ``PolarInterp::Auto`` (the default), which chooses by an estimate of their times. A coarse node is at the same offset
 :math:`\boldsymbol\delta`, in grid spacings, from every target, so one inverse FFT on the target grid of the Fourier
-coefficients of the surface times :math:`e^{i\mathbf{k}\cdot\boldsymbol\delta}` gives it for all the targets. The
+coefficients of the surface times :math:`e^{i\mathbf{k}\cdot\boldsymbol\delta}` gives it for all the targets. This
+follows DESC [CSDP2024]_, which interpolates the density in the same way, at every evaluation; BIEST interpolates only
+the surface, as the precomputed corrections need a sparse interpolation of the density and its transpose. The
 coordinates relative to the target are computed in that sum, with the factors :math:`e^{i\mathbf{k}\cdot\boldsymbol\delta}-1`,
 so that the nodes near the target lose no digits. With field periods, :math:`x+iy` has toroidal frequencies in only one
 class modulo their number, and :math:`w = (x+iy)\,e^{-im\phi}` and :math:`z` are periodic in a field period, so the FFTs

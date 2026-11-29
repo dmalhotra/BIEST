@@ -125,3 +125,5 @@ References
 .. [MCIO2019] D. Malhotra, A. Cerfon, L.-M. Imbert-Gérard, M. O'Neil, "Taylor states in stellarators: A fast high-order boundary integral solver," *Journal of Computational Physics* 397 (2019) 108791, `doi:10.1016/j.jcp.2019.06.067 <https://doi.org/10.1016/j.jcp.2019.06.067>`__, `arXiv:1902.01205 <https://arxiv.org/abs/1902.01205>`__.
 
 .. [MCOT2020] D. Malhotra, A. J. Cerfon, M. O'Neil, E. Toler, "Efficient high-order singular quadrature schemes in magnetic fusion," *Plasma Physics and Controlled Fusion* 62 (2020) 024004, `doi:10.1088/1361-6587/ab57f4 <https://doi.org/10.1088/1361-6587/ab57f4>`__, `arXiv:1909.07417 <https://arxiv.org/abs/1909.07417>`__.
+
+.. [CSDP2024] R. Conlin, J. Schilling, D. W. Dudt, D. Panici, R. Jorge, E. Kolemen, "High order free boundary MHD equilibria in DESC," (2024), `arXiv:2412.05680 <https://arxiv.org/abs/2412.05680>`__.

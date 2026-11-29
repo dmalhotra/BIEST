@@ -526,7 +526,7 @@ namespace biest {
       delete biop;
     }
 
-    template <class Real, sctl::Integer HedgehogOrder> template <class Kernel> void FieldPeriodBIOp<Real,HedgehogOrder>::SetupSingular(const biest::Surface<Real>& S, const Kernel& ker, const sctl::Integer digits, const sctl::Integer trg_NFP, const sctl::Long trg_Nt, const sctl::Long trg_Np, const sctl::Long src_Nt, const sctl::Long src_Np, const sctl::Vector<Real>& refine) {
+    template <class Real, sctl::Integer HedgehogOrder> template <class Kernel> void FieldPeriodBIOp<Real,HedgehogOrder>::SetupSingular(const biest::Surface<Real>& S, const Kernel& ker, const sctl::Integer digits, const sctl::Integer trg_NFP, const sctl::Long trg_Nt, const sctl::Long trg_Np, const sctl::Long src_Nt, const sctl::Long src_Np, const sctl::Vector<Real>& refine, const SingularQuadParams& quad) {
       const Real tol = sctl::pow<Real>((Real)0.1, digits);
       const sctl::Long sNt = (src_Nt == -1 ? trg_NFP * trg_Nt : src_Nt), sNp = (src_Np == -1 ? trg_Np : src_Np);
       trg_Nt_.ReInit(1);
@@ -537,10 +537,10 @@ namespace biest {
       trg_Np_[0] = trg_Np;
       // The quadrature grid: for the grids of the surface and of the density, and the fields refine, a multiple of the
       // target grid
-      detail_quadgrid::QuadGrid<SingularCorrection<Real,Kernel::Dim(0),Kernel::Dim(1),HedgehogOrder>>(quad_Nt_[0], quad_Np_[0], S.Coord(), S.NTor(), S.NPol(), tol, SingularQuadParams(), std::max<sctl::Long>(S.NTor(), sNt), std::max<sctl::Long>(S.NPol(), sNp), trg_NFP * trg_Nt, trg_Np, comm_, refine, sNt, sNp);
+      detail_quadgrid::QuadGrid<SingularCorrection<Real,Kernel::Dim(0),Kernel::Dim(1),HedgehogOrder>>(quad_Nt_[0], quad_Np_[0], S.Coord(), S.NTor(), S.NPol(), tol, quad, std::max<sctl::Long>(S.NTor(), sNt), std::max<sctl::Long>(S.NPol(), sNp), trg_NFP * trg_Nt, trg_Np, comm_, refine, sNt, sNp);
       const sctl::Vector<biest::Surface<Real>> Svec(1, sctl::Ptr2Itr<biest::Surface<Real>>((biest::Surface<Real>*)&S, 1), false); // a view of S
       SetGrids(Svec, trg_NFP);
-      SetupSingular0(ker, tol, SingularQuadParams(), sctl::Vector<Real>());
+      SetupSingular0(ker, tol, quad, sctl::Vector<Real>());
     }
 
     namespace detail_fieldperiod {

@@ -415,5 +415,43 @@ int main(int argc, char** argv) {
     }
   }
 
+  { // SingularQuadParams::interp_density_area, off and on: Green's identity S[du/dn] - D[u] = u/2 on the surface, and
+    // = u in the interior limit, for u = 1/|x| harmonic inside the surface; du/dn contains the unit normal
+    const sctl::Long Nt = 120, Np = 60, N = Nt * Np;
+    sctl::Vector<biest::Surface<Real>> Svec(1);
+    Svec[0] = biest::Surface<Real>(Nt, Np, biest::SurfType::RotatingEllipseWide);
+    sctl::Vector<Real> u(N), dudn(N);
+    {
+      const sctl::Vector<Real>& X = Svec[0].Coord();
+      sctl::Vector<Real> dX, normal;
+      biest::SurfaceOp<Real> surf_op(comm, Nt, Np);
+      surf_op.Grad2D(dX, X);
+      surf_op.SurfNormalAreaElem(&normal, nullptr, dX, &X);
+      for (sctl::Long i = 0; i < N; i++) {
+        const Real r2 = X[0 * N + i] * X[0 * N + i] + X[1 * N + i] * X[1 * N + i] + X[2 * N + i] * X[2 * N + i];
+        const Real xn = X[0 * N + i] * normal[0 * N + i] + X[1 * N + i] * normal[1 * N + i] + X[2 * N + i] * normal[2 * N + i];
+        u[i] = 1 / sctl::sqrt<Real>(r2);
+        dudn[i] = -xn * u[i] * u[i] * u[i];
+      }
+    }
+    const auto green = [&comm,&Svec,&u,&dudn,Nt,Np](auto* op_type, const biest::SingularQuadParams& q, const Real scal) {
+      using Op = std::remove_pointer_t<decltype(op_type)>;
+      Op S(comm), D(comm);
+      S.SetupSingular(Svec, biest::Laplace3D<Real>::FxU(), (Real)1e-10, q);
+      D.SetupSingular(Svec, biest::Laplace3D<Real>::DxU(), (Real)1e-10, q);
+      sctl::Vector<Real> Sq, Du;
+      S.Eval(Sq, dudn, 1, Nt, Np);
+      D.Eval(Du, u, 1, Nt, Np);
+      return MaxRelDiff(Sq - Du, u * scal);
+    };
+    for (const bool density_area : {false, true}) {
+      biest::SingularQuadParams q;
+      q.interp_density_area = density_area;
+      const std::string name = std::string("interp_density_area ") + (density_area ? "on" : "off") + ": Green's identity, ";
+      res.Check((name + "on the surface").c_str(), green((biest::FieldPeriodBIOp<Real>*)nullptr, q, 0.5), 2e-9);
+      res.Check((name + "interior limit (HedgehogOrder=4)").c_str(), green((biest::FieldPeriodBIOp<Real,4>*)nullptr, q, 1), 5e-8);
+    }
+  }
+
   return res.ExitCode();
 }

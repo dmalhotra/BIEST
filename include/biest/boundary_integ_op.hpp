@@ -76,8 +76,12 @@ template <class Real, sctl::Integer HedgehogOrder = 1> class FieldPeriodBIOp {
      * components in SoA order: e.g. the density, or the right-hand side of a
      * linear system whose solution will be the density; used only to choose
      * the quadrature grid, and not stored.
+     *
+     * @param[in] quad (optional) the singular quadrature and the upsampling
+     * factors (see SingularQuadParams); those that are zero are chosen for
+     * the digits.
      */
-    template <class Kernel> void SetupSingular(const biest::Surface<Real>& S, const Kernel& ker, const sctl::Integer digits, const sctl::Integer trg_NFP, const sctl::Long trg_Nt, const sctl::Long trg_Np, const sctl::Long src_Nt = -1, const sctl::Long src_Np = -1, const sctl::Vector<Real>& refine = sctl::Vector<Real>());
+    template <class Kernel> void SetupSingular(const biest::Surface<Real>& S, const Kernel& ker, const sctl::Integer digits, const sctl::Integer trg_NFP, const sctl::Long trg_Nt, const sctl::Long trg_Np, const sctl::Long src_Nt = -1, const sctl::Long src_Np = -1, const sctl::Vector<Real>& refine = sctl::Vector<Real>(), const SingularQuadParams& quad = SingularQuadParams());
 
     /**
      * Set up the operator for one or several surfaces, to the tolerance tol,

@@ -143,6 +143,22 @@ where :math:`k` runs over the polar nodes with weights :math:`\mathsf{w}_k`. The
 
 the trapezoidal rule plus a correction that acts only on the :math:`(2R+1)^2` grid points near the target.
 
+With ``SingularQuadParams::interp_density_area``, the interpolated function is :math:`f\sqrt{\det\mathbf{G}}` instead
+of :math:`f`: the area element moves out of the sum, to the patch point,
+
+.. math::
+
+   \mathsf{M}_{ij} = \sqrt{\det\mathbf{G}_{ij}}\,\Big( -\,\eta_{ij}\, K(\mathbf{x}_0 - \mathbf{x}_{ij})\,h_\theta h_\phi
+   \;+\; \sum_{k} L_{k,ij}\;\chi(\rho_k)\, K(\mathbf{x}_0 - \mathbf{x}_k)\,R^2 h_\theta h_\phi\,\rho_k\,\mathsf{w}_k \Big),
+
+at no cost in the setup or the evaluation. The area element is the square root of a polynomial in the derivatives of
+the surface coordinates, and varies sharply where the surface is strongly shaped; so does the unit normal, but the
+normal times the area element is that polynomial. For a density that contains the normal, such as
+:math:`\mathbf{B}\cdot\mathbf{n}` in virtual casing, the product is the smoother function to interpolate: on a
+strongly shaped quasi-helical surface (96 x 24 points per field period, 768 x 72 quadrature grid for the full torus), the external field
+from virtual casing gains 2.7 digits at 6 requested digits. For a smooth density it loses accuracy instead: the gradient
+of the single layer with density 1 on the same surface loses 1.8 digits.
+
 - **Setup** (``SetupSingular``): :math:`\mathcal{O}(n_\rho n_\omega)` kernel evaluations and interpolations per target, done
   once for a given surface and kernel.
 - **Evaluation** (``Eval``): the :math:`\mathcal{O}(N^2)` trapezoidal sum, plus :math:`\mathcal{O}(R^2)` operations

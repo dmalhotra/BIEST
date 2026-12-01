@@ -228,12 +228,22 @@ template <class Real, sctl::Integer HedgehogOrder = 1> class FieldPeriodBIOp {
      */
     template <class Kernel> void SetupSingular0(const Kernel& ker, const Real tol, const SingularQuadParams& quad, const sctl::Vector<Real>& refine, sctl::Integer NFP);
 
+    /**
+     * The area element, per unit parameter area, of surface s on an Nt x Np grid of the full torus, from its coordinates
+     * on the quadrature grid.
+     */
+    void AreaElem(sctl::Vector<Real>& area, const sctl::Long s, const sctl::Long Nt, const sctl::Long Np) const;
+
     BIOp* biop;
     sctl::StaticArray<sctl::Integer,2> kdim_; // the density and potential components of the kernel of the setup
     sctl::Vector<sctl::Integer> tor_orient_; // for each surface
     sctl::Vector<sctl::Long> trg_Nt_, trg_Np_, quad_Nt_, quad_Np_; // for each surface
     sctl::Vector<sctl::Vector<sctl::Long>> trg_idx_; // for each surface, the targets: indices of quadrature grid points
     sctl::Vector<biest::Surface<Real>> Svec_; // the surfaces on the quadrature grids
+    bool density_area_ = false; // SingularQuadParams::interp_density_area of the setup
+    sctl::Vector<sctl::Vector<Real>> inv_area_quad_; // with density_area_, for each surface, 1 / the area element on its quadrature grid
+    sctl::Vector<sctl::Vector<Real>> area_src_; // with density_area_, for each surface, the area element on the density grid of the setup
+    sctl::Vector<sctl::Long> area_src_Nt_, area_src_Np_; // the grids of area_src_
     sctl::Comm comm_;
 };
 

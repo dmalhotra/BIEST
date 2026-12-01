@@ -545,6 +545,11 @@ namespace biest {
       const sctl::Vector<biest::Surface<Real>> Svec(1, sctl::Ptr2Itr<biest::Surface<Real>>((biest::Surface<Real>*)&S, 1), false); // a view of S
       SetGrids(Svec, trg_NFP);
       SetupSingular0(ker, tol, quad, sctl::Vector<Real>(), 1); // no symmetry assumed
+      if (density_area_) {
+        area_src_Nt_[0] = sNt;
+        area_src_Np_[0] = sNp;
+        AreaElem(area_src_[0], 0, sNt, sNp);
+      }
     }
 
     namespace detail_fieldperiod {
@@ -593,6 +598,11 @@ namespace biest {
         biest::SurfaceOp<Real>::Resample(Rq_, quad_Nt_[s], quad_Np_[s], sctl::Vector<Real>(Nr * cnt[s], Rf_buf.begin() + Nr * dsp[s], false), Svec[s].NTor(), Svec[s].NPol());
       }
       SetupSingular0(ker, tol, quad, Rq, NFP);
+      for (sctl::Long s = 0; s < Nsurf && density_area_; s++) {
+        area_src_Nt_[s] = Svec[s].NTor();
+        area_src_Np_[s] = Svec[s].NPol();
+        AreaElem(area_src_[s], s, Svec[s].NTor(), Svec[s].NPol());
+      }
     }
 
     template <class Real, sctl::Integer HedgehogOrder> void FieldPeriodBIOp<Real,HedgehogOrder>::SetGrids(const sctl::Vector<biest::Surface<Real>>& Svec, const sctl::Integer NFP) {
@@ -677,7 +687,27 @@ namespace biest {
           sctl::Vector<Real> Ffd(kdim_[0] * Nf, Ff.begin() + d * kdim_[0] * Nf, false);
           biest::SurfaceOp<Real>::CompleteVecField(Ffd, half_period, NFP[s], src_Nt[s], src_Np[s], Fd, parity, tor_orient_[s]);
         }
+        if (!density_area_) {
+          biest::SurfaceOp<Real>::Resample(Fq_, quad_Nt_[s], quad_Np_[s], Ff, torus_Nt, src_Np[s]);
+          continue;
+        }
+        // SingularQuadParams::interp_density_area: the densities times the area element are resampled, then divided by
+        // the area element on the quadrature grid; the area element on the grid of the densities from the setup, or
+        // computed here for another grid
+        const bool setup_grid = (area_src_Nt_[s] == torus_Nt && area_src_Np_[s] == src_Np[s]);
+        sctl::ScratchBuf<Real> area_buf(setup_grid ? 0 : Nf);
+        sctl::Vector<Real> area_other(area_buf);
+        if (!setup_grid) AreaElem(area_other, s, torus_Nt, src_Np[s]);
+        const sctl::Vector<Real>& area = (setup_grid ? area_src_[s] : area_other);
+        const sctl::Vector<Real>& inv_area_q = inv_area_quad_[s];
+        const sctl::Long ncomp = dof * kdim_[0];
+        sctl::omp_par::parallel_for(Nf, [&Ff,&area,ncomp,Nf](const sctl::Long i) {
+          for (sctl::Long k = 0; k < ncomp; k++) Ff[k * Nf + i] *= area[i];
+        });
         biest::SurfaceOp<Real>::Resample(Fq_, quad_Nt_[s], quad_Np_[s], Ff, torus_Nt, src_Np[s]);
+        sctl::omp_par::parallel_for(Nq, [&Fq_,&inv_area_q,ncomp,Nq](const sctl::Long i) {
+          for (sctl::Long k = 0; k < ncomp; k++) Fq_[k * Nq + i] *= inv_area_q[i];
+        });
       }
       const sctl::Vector<Real> Fq(dof * kdim_[0] * Nquad, Fq_buf.begin(), false);
       op(Fq);
@@ -718,6 +748,29 @@ namespace biest {
       q.upsample_t = 1;
       q.upsample_p = 1;
       biop->SetupSingular(Svec_, ker, trg_idx_, tol, q, refine, NFP); // in the memory of the earlier setup
+
+      // With interp_density_area, 1 / the area elements on the quadrature grids; those on the density grids are set by
+      // the caller
+      const sctl::Long Nsurf = Svec_.Dim();
+      density_area_ = quad.interp_density_area;
+      inv_area_quad_.ReInit(density_area_ ? Nsurf : 0);
+      area_src_.ReInit(density_area_ ? Nsurf : 0);
+      area_src_Nt_.ReInit(density_area_ ? Nsurf : 0);
+      area_src_Np_.ReInit(density_area_ ? Nsurf : 0);
+      for (sctl::Long s = 0; s < inv_area_quad_.Dim(); s++) {
+        AreaElem(inv_area_quad_[s], s, quad_Nt_[s], quad_Np_[s]);
+        for (auto& a : inv_area_quad_[s]) a = 1 / a;
+      }
+    }
+
+    template <class Real, sctl::Integer HedgehogOrder> void FieldPeriodBIOp<Real,HedgehogOrder>::AreaElem(sctl::Vector<Real>& area, const sctl::Long s, const sctl::Long Nt, const sctl::Long Np) const {
+      const biest::SurfaceOp<Real> surf_op(comm_, Nt, Np);
+      sctl::ScratchBuf<Real> X_buf(COORD_DIM * Nt * Np), dX_buf(COORD_DIM * 2 * Nt * Np);
+      sctl::Vector<Real> X(X_buf), dX(dX_buf);
+      biest::SurfaceOp<Real>::Resample(X, Nt, Np, Svec_[s].Coord(), quad_Nt_[s], quad_Np_[s]);
+      surf_op.Grad2D(dX, X);
+      surf_op.SurfNormalAreaElem(nullptr, &area, dX, &X);
+      area *= (Real)(Nt * Np); // SurfNormalAreaElem() gives it per grid cell
     }
 
 }

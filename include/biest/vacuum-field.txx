@@ -67,6 +67,18 @@ namespace biest {
   };
 
 
+  namespace detail_vacuumfield {
+    /**
+     * The quadrature parameters of the vacuum-field solvers: interp_density_area, since the densities contain the unit
+     * normal or the inverse of the area element (the boundary data B.n, the solutions sigma, and the net current J0).
+     */
+    inline SingularQuadParams DensityAreaParams() {
+      SingularQuadParams q;
+      q.interp_density_area = true;
+      return q;
+    }
+  }
+
   template <class Real, bool exterior> VacuumFieldBase<Real,exterior>::VacuumFieldBase(bool verbose) : LaplaceFxdU(sctl::Comm::Self()), LaplaceFxU(sctl::Comm::Self()), Svec(1), NFP_(0), digits_(10), Nt_(0), Np_(0), torus_Nt_(0), tor_orient_(1), verbose_(verbose), dosetup(true), dosetup_LaplaceFxU(true) {
   }
 
@@ -150,7 +162,7 @@ namespace biest {
       sctl::ScratchBuf<Real> R_buf(torus_Nt_ * Np_);
       sctl::Vector<Real> R(R_buf);
       SurfaceOp<Real>::CompleteVecField(R, half_period, NFP_, Nt_, Np_, sctl::Vector<Real>((sctl::Long)B1_dot_N.size(), sctl::Ptr2Itr<Real>((Real*)B1_dot_N.data(), (sctl::Long)B1_dot_N.size()), false), Parity::Odd, tor_orient_);
-      LaplaceFxdU.SetupSingular(Svec[0], Laplace3D<Real>::FxdU(), digits_, torus_Nt_ / Nt_, Nt_, Np_, -1, -1, R);
+      LaplaceFxdU.SetupSingular(Svec[0], Laplace3D<Real>::FxdU(), digits_, torus_Nt_ / Nt_, Nt_, Np_, -1, -1, R, detail_vacuumfield::DensityAreaParams());
       dosetup = false;
     }
 
@@ -275,7 +287,7 @@ namespace biest {
       sctl::ScratchBuf<Real> R_buf(torus_Nt_ * Np_);
       sctl::Vector<Real> R(R_buf);
       SurfaceOp<Real>::CompleteVecField(R, half_period, NFP_, Nt_, Np_, sigma_view, Parity::Odd, tor_orient_);
-      LaplaceFxU.SetupSingular(Svec[0], Laplace3D<Real>::FxU(), digits_, torus_Nt_ / Nt_, Nt_, Np_, -1, -1, R);
+      LaplaceFxU.SetupSingular(Svec[0], Laplace3D<Real>::FxU(), digits_, torus_Nt_ / Nt_, Nt_, Np_, -1, -1, R, detail_vacuumfield::DensityAreaParams());
       dosetup_LaplaceFxU = false;
     }
 

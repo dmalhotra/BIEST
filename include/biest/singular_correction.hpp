@@ -38,6 +38,8 @@ enum class PolarInterp {
  * The singular quadrature interpolates the density from the patch to the polar grid, or with interp_density_area the
  * density times the area element: more accurate when that product is the smoother of the two, as for a density that
  * contains the unit normal on a surface whose area element varies sharply; less accurate for a smooth density.
+ * FieldPeriodBIOp resamples a density given on another grid to the quadrature grid in the same way with
+ * interp_density_area: the density times the area element, divided by the area element on the quadrature grid.
  */
 struct SingularQuadParams {
   sctl::Integer patch_rad = 0; ///< radius of the patch, in grid spacings: (2 patch_rad + 1)^2 grid points

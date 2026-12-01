@@ -176,6 +176,16 @@ strongly shaped quasi-helical surface (96 x 24 points per field period, 768 x 72
 from virtual casing gains 2.7 digits at 6 requested digits. For a smooth density it loses accuracy instead: the gradient
 of the single layer with density 1 on the same surface loses 1.8 digits.
 
+``FieldPeriodBIOp`` resamples a density given on another grid (one field period, or a coarser grid) to the quadrature
+grid by Fourier interpolation; with ``interp_density_area`` it resamples :math:`f\sqrt{\det\mathbf{G}}` and divides
+by the area element on the quadrature grid. The area elements on the quadrature grid and on the grid of the densities
+of the setup are computed in the setup; on any other grid, in each evaluation. The vacuum-field solvers
+(``ExtVacuumField``, ``IntVacuumField``) set ``interp_density_area``, since their densities contain the unit normal or
+the inverse of the area element (:math:`\mathbf{B}\cdot\mathbf{n}`, :math:`\sigma` and the net current). On a W7-X boundary (Fourier modes up to 18, 12 requested digits), the interior
+vacuum field gains 3.5 digits on a 135 x 135 grid per field period (6.8 to 10.3) and 2.3 digits on 162 x 162, and the
+exterior field from the coils 4.0 and 2.8 digits; most of the gain is in the resampling, which the interpolation to the
+polar grids alone does not change there.
+
 - **Setup** (``SetupSingular``): :math:`\mathcal{O}(n_\rho n_\omega)` kernel evaluations and interpolations per target, done
   once for a given surface and kernel.
 - **Evaluation** (``Eval``): the :math:`\mathcal{O}(N^2)` trapezoidal sum, plus :math:`\mathcal{O}(R^2)` operations

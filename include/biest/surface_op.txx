@@ -105,17 +105,19 @@ namespace detail_surfop {
   /**
    * Transform along the columns of dof blocks of rows, FFT_COLS columns at a time by each thread. Of column q < Qm of
    * block k, the Nt0 complex values A[(k*Nt0 + t)*ld + q] are transformed, op(c1, c0, q) sets from these Fourier
-   * coefficients c0 the Nt1 coefficients c1 (iterators to complex values), and their inverse transform is written to
-   * B[(k*Nt1 + t)*ld + q]; the columns from Qm to ld are set to zero. The leading dimension ld is PaddedCols(Qm), and B
-   * may be A if Nt1 = Nt0.
+   * coefficients c0 the Nt1 coefficients c1 (iterators to complex values), and the rows r0 + i, for i from 0 to Nr - 1
+   * (modulo Nt1), of their inverse transform are written to B[(k*Nr + i)*ld + q], all Nt1 rows by default; the columns
+   * from Qm to ld are set to zero. The leading dimension ld is PaddedCols(Qm), and B may be A if Nt1 = Nt0 and all the
+   * rows are written.
    */
-  template <class Real, class Op> void Columns(const sctl::Iterator<Real> B, const sctl::Long Nt1, const sctl::ConstIterator<Real> A, const sctl::Long Nt0, const sctl::Long dof, const sctl::Long ld, const sctl::Long Qm, const Op& op) {
+  template <class Real, class Op> void Columns(const sctl::Iterator<Real> B, const sctl::Long Nt1, const sctl::ConstIterator<Real> A, const sctl::Long Nt0, const sctl::Long dof, const sctl::Long ld, const sctl::Long Qm, const Op& op, const sctl::Long r0 = 0, sctl::Long Nr = -1) {
     constexpr sctl::Long CB = FFT_COLS;
     SCTL_ASSERT(ld == PaddedCols(Qm));
     const sctl::Long Nb = ld / CB; // blocks of columns of each block of rows
+    if (Nr < 0) Nr = Nt1;
     const sctl::FFT<Real>& fwd = CachedFFT<Real>(sctl::FFT_Type::C2C, CB, Nt0);
     const sctl::FFT<Real>& inv = CachedFFT<Real>(sctl::FFT_Type::C2C_INV, CB, Nt1);
-    ForBlocks(dof * Nb, dof * Qm * (Nt0 + Nt1), [Nt0,Nt1,Nb,A,ld,Qm,&op,B,&fwd,&inv](const sctl::Long task0, const sctl::Long task1) {
+    ForBlocks(dof * Nb, dof * Qm * (Nt0 + Nt1), [Nt0,Nt1,Nb,A,ld,Qm,&op,B,&fwd,&inv,r0,Nr](const sctl::Long task0, const sctl::Long task1) {
       sctl::ScratchBuf<Real> a_buf(CB * Nt0 * 2), ahat_buf(CB * Nt0 * 2), bhat_buf(CB * Nt1 * 2), b_buf(CB * Nt1 * 2);
       sctl::Vector<Real> a(a_buf), ahat(ahat_buf), bhat(bhat_buf), b(b_buf);
       for (sctl::Long task = task0; task < task1; task++) {
@@ -134,8 +136,9 @@ namespace detail_surfop {
           else for (sctl::Long t = 0; t < 2 * Nt1; t++) c1[t] = 0;
         }
         inv.Execute(bhat, b, false);
-        for (sctl::Long t = 0; t < Nt1; t++) {
-          const sctl::Iterator<Real> dst = B + ((k * Nt1 + t) * ld + q0) * 2;
+        for (sctl::Long i = 0; i < Nr; i++) {
+          const sctl::Long t = ((r0 + i) % Nt1 + Nt1) % Nt1;
+          const sctl::Iterator<Real> dst = B + ((k * Nr + i) * ld + q0) * 2;
           for (sctl::Long j = 0; j < CB; j++) {
             dst[j * 2 + 0] = b[(j * Nt1 + t) * 2 + 0];
             dst[j * 2 + 1] = b[(j * Nt1 + t) * 2 + 1];

@@ -319,7 +319,7 @@ namespace biest {
           if (!q.rad_nodes) q.rad_nodes = q0.rad_nodes;
           if (!q.ang_nodes) q.ang_nodes = q0.ang_nodes;
         }
-        singular_correction[i].Setup(q, Nt / Nt0[i], Np / Np0[i], Nt, Np, Xsrc[i], dXsrc[i], ker, normal_orient[i], trg_idx[i], NFP);
+        singular_correction[i].Setup(q, Nt / Nt0[i], Np / Np0[i], Nt, Np, Xsrc[i], dXsrc[i], ker, normal_orient[i], trg_idx[i], NFP, tol);
       }
       SetupCross(Svec, ker, tol, refine);
     }

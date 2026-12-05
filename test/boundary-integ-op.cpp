@@ -555,5 +555,60 @@ int main(int argc, char** argv) {
     }
   }
 
+  { // The Lagrange interpolation from the grid upsampled by Fourier interpolation (SingularQuadParams::interp_upsample):
+    // the corrections closer to those of the Fourier interpolation the more it is upsampled; at the targets of a few
+    // rows about the first row of the grid, the same as with the targets on all the rows; and with interp_upsample = 0,
+    // the factors chosen for a tolerance, and the corrections within it
+    const biest::Surface<Real> S(60, 30, biest::SurfType::RotatingEllipseWide);
+    const sctl::Long Nt = S.NTor(), Np = S.NPol(), N = Nt * Np;
+    sctl::Vector<Real> dX, F(N);
+    biest::SurfaceOp<Real>(comm, Nt, Np).Grad2D(dX, S.Coord());
+    for (sctl::Long i = 0; i < N; i++) F[i] = 1 + S.Coord()[2 * N + i];
+    // The corrections of S[f] at the targets of the given rows of the grid, and the upsampling factors used
+    const auto correction = [&comm,&quad,&S,&dX,&F,Nt,Np](sctl::Vector<Real>& U, const std::vector<sctl::Long>& rows, const biest::PolarInterp interp, const sctl::Integer upsample, const Real tol) {
+      sctl::Vector<sctl::Long> trg_idx;
+      for (const sctl::Long t : rows) {
+        for (sctl::Long p = 0; p < Np; p++) trg_idx.PushBack(t * Np + p);
+      }
+      biest::SingularQuadParams q = quad;
+      q.interp = interp;
+      q.interp_upsample = upsample;
+      biest::SingularCorrection<Real,1,1> corr(comm);
+      corr.Setup(q, 1, 1, Nt, Np, S.Coord(), dX, biest::Laplace3D<Real>::FxU(), 1, trg_idx, 1, tol);
+      U.ReInit(0);
+      corr(U, F);
+      return std::make_pair(corr.InterpUpsample(0), corr.InterpUpsample(1));
+    };
+    std::vector<sctl::Long> all_rows;
+    for (sctl::Long t = 0; t < Nt; t++) all_rows.push_back(t);
+    sctl::Vector<Real> UF, UL[4];
+    correction(UF, all_rows, biest::PolarInterp::Fourier, 0, 0);
+    bool factors = true;
+    for (sctl::Integer u = 1; u <= 3; u++) {
+      const auto f = correction(UL[u], all_rows, biest::PolarInterp::Lagrange, u, 0);
+      factors = factors && f.first == u && f.second == u;
+    }
+    res.Check("interp_upsample: the upsampling factors used are those given", (factors ? 0 : 1), 0);
+    res.Check("interp_upsample 1: the corrections against PolarInterp::Fourier", MaxRelDiff(UL[1], UF), 1e-9);
+    res.Check("interp_upsample 2: the corrections against PolarInterp::Fourier", MaxRelDiff(UL[2], UF), 1e-12);
+    res.Check("interp_upsample 3: the corrections against PolarInterp::Fourier", MaxRelDiff(UL[3], UF), 1e-12);
+    {
+      const std::vector<sctl::Long> rows = {Nt - 2, Nt - 1, 0, 1};
+      sctl::Vector<Real> U, U_all(rows.size() * Np);
+      correction(U, rows, biest::PolarInterp::Lagrange, 2, 0);
+      for (sctl::Long i = 0; i < (sctl::Long)rows.size(); i++) {
+        for (sctl::Long p = 0; p < Np; p++) U_all[i * Np + p] = UL[2][rows[i] * Np + p];
+      }
+      res.Check("interp_upsample 2: targets on 4 rows about the first against all", MaxRelDiff(U, U_all), 1e-14);
+    }
+    for (const Real tol : {(Real)1e-6, (Real)1e-9, (Real)1e-12}) {
+      sctl::Vector<Real> U;
+      const auto f = correction(U, all_rows, biest::PolarInterp::Lagrange, 0, tol);
+      char name[128];
+      std::snprintf(name, sizeof(name), "interp_upsample 0, tol %.0e: factors %d x %d, against PolarInterp::Fourier", (double)tol, (int)f.first, (int)f.second);
+      res.Check(name, MaxRelDiff(U, UF), tol);
+    }
+  }
+
   return res.ExitCode();
 }

@@ -124,7 +124,7 @@ solves in ``test/bie-solvers.cpp`` take 32% more iterations.
 
 The surface (not the density) can instead be interpolated to the coarse nodes by Fourier interpolation, for all the
 targets at once: ``interp`` of ``SingularQuadParams`` is ``PolarInterp::Fourier``, ``PolarInterp::Lagrange``, or
-``PolarInterp::Auto`` (the default), which chooses by an estimate of their times. A coarse node is at the same offset
+``PolarInterp::Auto`` (the default), which chooses as described below. A coarse node is at the same offset
 :math:`\boldsymbol\delta`, in grid spacings, from every target, so one inverse FFT on the target grid of the Fourier
 coefficients of the surface times :math:`e^{i\mathbf{k}\cdot\boldsymbol\delta}` gives it for all the targets. This
 follows DESC [CSDP2024]_, which interpolates the density in the same way, at every evaluation; BIEST interpolates only
@@ -138,6 +138,31 @@ whose transpose builds the correction weights. On an AMD EPYC 9474F, for the W7-
 points and the tolerance :math:`10^{-10}`, the setup of the double layer takes 0.067 s instead of 0.086 s with 96
 threads, and 4.6 s instead of 8.0 s with one. Every process computes the FFTs for all the targets, so with many
 processes for a surface ``Auto`` chooses the Lagrange interpolation.
+
+The Lagrange interpolation of the surface can also be from the quadrature grid upsampled by Fourier interpolation,
+``interp_upsample`` times in each direction, which it then resolves with more points per wavelength. Each process
+upsamples only the rows that the windows of its targets reach. The coordinates are kept as their values at the
+points of the quadrature grid and, at the other points, as their differences from those, computed with the factors
+:math:`e^{i\mathbf{k}\cdot\boldsymbol\delta}-1` as for the Fourier interpolation: the interpolation subtracts the
+target from the first and adds the second, so that the nodes near the target lose no digits. (The upsampled
+coordinates themselves carry rounding errors of about :math:`10^{-16}` of the size of the surface, which do not vanish
+at the target; on the W7-X surface below they limited the double layer to 10.7 digits instead of 11.6.) The windows of
+a target cover :math:`U_tU_p` times the points of its patch on the upsampled grid, more than the cores keep in the
+caches that they share, so each thread interpolates 8 neighboring targets at a time, whose windows overlap: on two AMD
+EPYC 7742 with all 128 cores and :math:`3\times 3` upsampling, this takes the setup of the targets from 3.3 to 1.6
+times that with the interpolation from the patch. With ``interp_upsample = 0`` (the default) the factors are the least,
+from 1 to 3 in each direction, at which the error of the local interpolation along the grid lines (estimated from
+their Fourier coefficients and measured on the lines where the estimate is largest, as for the fields of the
+refinement below) is within half the tolerance: of the coordinates relative to the grid spacing (the smaller of the
+largest spacings along the two directions), and of the tangent vectors relative to their largest size. ``Auto`` takes
+the faster, by the estimate of their times, of this and the Fourier interpolation, which is exact; or the Fourier
+interpolation if no factor up to 3 is within the tolerance (with a warning when it is not possible either). On two AMD
+EPYC 9474F with all 96 cores, for a half-flux W7-X surface of :math:`216\times 216` points in each of its 5 field
+periods, on which the Lagrange interpolation from the quadrature grid limits the double layer to 6.6 digits, and the
+tolerances :math:`10^{-8}`, :math:`10^{-10}` and :math:`10^{-12}`: set up without its field periods, the double layer
+chooses the factors :math:`1\times 2`, :math:`2\times 2` and :math:`2\times 3` and takes 0.23, 0.35 and 0.53 s, with
+9.1, 10.6 and 11.6 digits, instead of 0.45, 0.66 and 0.94 s with the Fourier interpolation; set up with them, it
+chooses the Fourier interpolation on one field period, 0.15, 0.22 and 0.32 s.
 
 Precomputed sparse correction
 -----------------------------
